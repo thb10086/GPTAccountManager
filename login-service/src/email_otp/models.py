@@ -1,0 +1,84 @@
+"""Email OTP 模块的请求/响应数据模型。"""
+from __future__ import annotations
+
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+
+class OtpAccount(BaseModel):
+    """单个邮箱账户（支持自定义 IMAP 覆盖）。"""
+
+    email: str
+    password: str
+    # 可选：覆盖自动解析的 IMAP 配置（自定义域名场景）
+    imap_host: Optional[str] = None
+    imap_port: Optional[int] = None
+    use_ssl: Optional[bool] = None
+
+
+class EmailPreview(BaseModel):
+    """邮件精简视图。"""
+
+    sender: str = ""
+    subject: str = ""
+    date: str = ""
+    body: str = ""
+
+
+class OtpResult(BaseModel):
+    """取码结果。"""
+
+    email: str
+    success: bool
+    code: Optional[str] = None
+    provider: str = ""
+    email_preview: Optional[EmailPreview] = None
+    links: list[str] = Field(default_factory=list)
+    error: Optional[str] = None
+    elapsed_ms: int = 0
+
+
+class FetchLatestRequest(BaseModel):
+    """获取最新一封邮件并尝试取码。"""
+
+    account: OtpAccount
+    extract_code: bool = True
+    # 可选：按发件人/主题关键词过滤
+    from_sender: Optional[str] = None
+    subject_contains: Optional[str] = None
+
+
+class WaitCodeRequest(BaseModel):
+    """等待新到邮件（触发 OTP 后调用），轮询直到取到码或超时。"""
+
+    account: OtpAccount
+    from_sender: Optional[str] = None
+    subject_contains: Optional[str] = None
+    # 总超时（秒），留空使用服务默认
+    timeout: Optional[int] = None
+    # 轮询间隔（秒），留空使用服务默认
+    interval: Optional[int] = None
+    # 仅接受调用之后新到达的邮件（基于起始邮件数量基线）
+    since_now: bool = True
+
+
+class BatchOtpRequest(BaseModel):
+    """批量取码（并发）。"""
+
+    accounts: list[OtpAccount]
+    extract_code: bool = True
+    from_sender: Optional[str] = None
+    subject_contains: Optional[str] = None
+    # 覆盖服务默认并发
+    concurrency: Optional[int] = None
+
+
+class BatchOtpResponse(BaseModel):
+    """批量取码汇总。"""
+
+    total: int
+    succeeded: int
+    failed: int
+    elapsed_ms: int
+    results: list[OtpResult]
