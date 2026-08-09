@@ -1,0 +1,35 @@
+node_modules/
+dist/
+dist-electron/
+release/
+*.log
+.env
+.env.*
+!.env.example
+.playwright-cli/
+output/
+.build-cache/
+
+# Python (login-service)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 运行时数据与凭证（切勿提交）
+login-service/data/
+**/sessions/
+*.secure
+accounts.json
+credentials.json
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
