@@ -18,22 +18,31 @@ from src.email_otp import (
     OtpResult,
     WaitCodeRequest,
 )
+from src.openai_auth import OpenAiAuthService
+from src.openai_auth.models import (
+    BatchLoginRequest,
+    BatchLoginResponse,
+    LoginRequest,
+    LoginResult,
+)
 
 settings = get_settings()
 service = EmailOtpService(settings)
+auth_service = OpenAiAuthService(otp_service=service, settings=settings)
 
 app = FastAPI(
-    title="Email OTP Service",
-    version="0.1.0",
-    description="通过 IMAP 拉取邮箱验证码（mail.com 优先，可插拔多提供商）。",
+    title="Login Service",
+    version="0.2.0",
+    description="自建登录服务：Email OTP 取码 + OpenAI Auth0 登录。",
 )
 
 
 @app.get("/")
 async def root() -> dict:
     return {
-        "service": "email-otp",
+        "service": "login-service",
         "version": app.version,
+        "modules": ["email-otp", "openai-auth"],
         "max_concurrency": settings.max_concurrency,
     }
 
@@ -59,6 +68,18 @@ async def otp_wait(request: WaitCodeRequest) -> OtpResult:
 async def otp_batch(request: BatchOtpRequest) -> BatchOtpResponse:
     """批量并发取码。"""
     return await service.fetch_batch(request)
+
+
+@app.post("/auth/login", response_model=LoginResult)
+async def auth_login(request: LoginRequest) -> LoginResult:
+    """OpenAI Auth0 登录：邮箱+密码换取 accessToken 与会话，必要时自动取邮箱 OTP。"""
+    return await auth_service.login(request)
+
+
+@app.post("/auth/batch", response_model=BatchLoginResponse)
+async def auth_batch(request: BatchLoginRequest) -> BatchLoginResponse:
+    """批量并发登录。"""
+    return await auth_service.login_batch(request)
 
 
 def main() -> None:

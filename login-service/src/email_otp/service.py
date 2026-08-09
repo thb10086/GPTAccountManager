@@ -64,6 +64,14 @@ class EmailOtpService:
     async def wait_for_code(self, request: WaitCodeRequest) -> OtpResult:
         return await asyncio.to_thread(self._wait_for_code_sync, request)
 
+    def wait_for_code_blocking(self, request: WaitCodeRequest) -> OtpResult:
+        """同步阻塞版等待取码。
+
+        供已在独立线程中运行的调用方复用（如登录流程的 OTP 回调），
+        避免重复实现轮询逻辑。
+        """
+        return self._wait_for_code_sync(request)
+
     def _wait_for_code_sync(self, request: WaitCodeRequest) -> OtpResult:
         account = request.account
         timeout = request.timeout or self.settings.wait_timeout
