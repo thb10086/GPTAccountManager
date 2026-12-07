@@ -4,24 +4,24 @@
 
 @layer base {
   :root {
-    --background: 40 8% 96%;
-    --foreground: 222 18% 15%;
+    --background: 220 14% 97%;
+    --foreground: 222 28% 14%;
     --card: 0 0% 100%;
     --card-foreground: 222 36% 12%;
-    --primary: 217 84% 52%;
+    --primary: 217 91% 60%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 40 7% 94%;
+    --secondary: 220 16% 96%;
     --secondary-foreground: 222 25% 20%;
-    --muted: 40 7% 94%;
-    --muted-foreground: 215 10% 43%;
+    --muted: 220 16% 96%;
+    --muted-foreground: 220 12% 38%;
     --accent: 210 24% 95%;
     --accent-foreground: 222 36% 12%;
     --destructive: 0 72% 52%;
     --destructive-foreground: 0 0% 100%;
-    --border: 220 9% 86%;
-    --input: 220 9% 82%;
-    --ring: 217 84% 52%;
-    --radius: 0.375rem;
+    --border: 220 14% 86%;
+    --input: 220 13% 80%;
+    --ring: 217 91% 60%;
+    --radius: 0.625rem;
   }
 
   * {
@@ -35,10 +35,14 @@
   }
 
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply bg-background text-foreground;
     margin: 0;
-    font-family: "Segoe UI", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+    font-size: 14px;
+    font-feature-settings: normal;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: auto;
   }
 
   button,
@@ -46,6 +50,75 @@
   textarea {
     font: inherit;
   }
+}
+
+/* The product UI intentionally stays quiet and utilitarian: one accent color,
+   compact radii and no template-like gradient/float treatments. */
+.consumer-shell [class*="bg-gradient"] {
+  background-image: none !important;
+}
+
+.consumer-shell button:hover {
+  transform: none !important;
+}
+
+.consumer-shell .rounded-3xl {
+  border-radius: 14px !important;
+}
+
+.consumer-shell .rounded-2xl {
+  border-radius: 12px !important;
+}
+
+.consumer-shell .rounded-xl {
+  border-radius: 9px !important;
+}
+
+.consumer-shell [class*="shadow-indigo"],
+.consumer-shell [class*="shadow-violet"] {
+  --tw-shadow-color: rgb(15 23 42 / 0.08) !important;
+}
+
+/* Keep desktop copy readable on 100% and 125% Windows display scaling. */
+.consumer-shell .text-\[8px\] {
+  font-size: 10px !important;
+  line-height: 1.4 !important;
+}
+
+.consumer-shell .text-\[9px\] {
+  font-size: 11px !important;
+  line-height: 1.45 !important;
+}
+
+.consumer-shell .text-\[10px\] {
+  font-size: 12px !important;
+  line-height: 1.5 !important;
+}
+
+.consumer-shell .text-\[11px\] {
+  font-size: 13px !important;
+  line-height: 1.5 !important;
+}
+
+.consumer-shell .text-\[12px\],
+.consumer-shell .text-xs {
+  font-size: 13px !important;
+  line-height: 1.5 !important;
+}
+
+.consumer-shell svg {
+  flex-shrink: 0;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.consumer-shell button:not(:disabled) {
+  cursor: pointer;
+}
+
+.consumer-shell button:disabled {
+  cursor: not-allowed;
 }
 
 ::-webkit-scrollbar {
@@ -70,10 +143,23 @@
   background: rgb(37 99 235 / 0.16);
 }
 
-.rounded-xl {
-  border-radius: 6px !important;
+button {
+  -webkit-tap-highlight-color: transparent;
 }
 
-.rounded-2xl {
-  border-radius: 8px !important;
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid hsl(var(--ring) / 0.38);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button,
+  input,
+  textarea,
+  select {
+    transition-duration: 180ms;
+  }
 }

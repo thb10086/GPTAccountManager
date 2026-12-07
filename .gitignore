@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-electron/
 release/
+release-*/
 *.log
 .env
 .env.*
@@ -9,6 +10,11 @@ release/
 .playwright-cli/
 output/
 .build-cache/
+.build-temp/
+.pnpm-store/
+vendor/postgresql/
+build/packaging-temp/
+build/restricted-launcher.exe
 
 # Python (login-service)
 __pycache__/
@@ -23,10 +29,13 @@ env/
 
 # 运行时数据与凭证（切勿提交）
 login-service/data/
+login-service/build/
+login-service/dist/
 **/sessions/
 *.secure
 accounts.json
 credentials.json
+login-service/scripts/_gmx_2fa_response.html
 
 # IDE / OS
 .idea/

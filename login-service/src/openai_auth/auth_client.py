@@ -7,10 +7,36 @@ from __future__ import annotations
 
 import json as json_lib
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
+from curl_cffi import CurlError
 from curl_cffi import requests as cffi_requests
 
 from .constants import DEFAULT_TIMEOUT, IMPERSONATE, USER_AGENT
+from ..proxy import ProxyError, describe_proxy_route, normalize_proxy_url, to_curl_proxy_url
+
+
+class AuthNetworkError(ConnectionError):
+    """A transport failure, with actionable context and no URL/token secrets."""
+
+    def __init__(self, error: CurlError, method: str, url: str, proxy: Optional[str]):
+        self.curl_code = int(error.code)
+        self.target_host = urlsplit(url).hostname or "目标服务"
+        self.route = describe_proxy_route(proxy)
+        reason = {
+            5: "代理域名解析失败，请检查代理地址和 DNS",
+            6: "目标域名解析失败，请检查 DNS 或使用代理端解析",
+            7: "无法建立连接，请检查代理端口及节点是否运行",
+            28: "连接或响应超时，请检查节点连通性",
+            35: "TLS 握手失败或连接被中断，请检查代理节点、DNS 和网络拦截",
+            56: "接收连接被中断，请检查代理节点或隧道认证",
+            60: "TLS 证书校验失败，请检查系统时间、信任证书及 HTTPS 拦截",
+            97: "SOCKS 代理连接失败，请检查代理认证及目标域名解析",
+        }.get(self.curl_code, "网络传输失败，请检查代理及网络连接")
+        super().__init__(
+            f"网络连接失败：{method} {self.target_host}；{reason}"
+            f"（curl {self.curl_code}；{self.route}）。请在设置中测试登录连接后重试"
+        )
 
 
 class AuthHttpClient:
@@ -23,7 +49,9 @@ class AuthHttpClient:
         impersonate: str = IMPERSONATE,
     ) -> None:
         self._session = cffi_requests.Session()
-        self.proxy = proxy
+        self.proxy = normalize_proxy_url(proxy) or None
+        if proxy and not self.proxy:
+            raise ProxyError("代理地址格式不正确")
         self.timeout = timeout
         self.impersonate = impersonate
 
@@ -34,14 +62,7 @@ class AuthHttpClient:
         headers: Optional[dict[str, str]] = None,
         allow_redirects: bool = True,
     ) -> cffi_requests.Response:
-        return self._session.get(
-            url,
-            headers=self._headers(headers),
-            allow_redirects=allow_redirects,
-            impersonate=self.impersonate,
-            timeout=self.timeout,
-            proxies=self._proxies(),
-        )
+        return self._request("GET", url, headers=headers, allow_redirects=allow_redirects)
 
     def post(
         self,
@@ -51,16 +72,24 @@ class AuthHttpClient:
         headers: Optional[dict[str, str]] = None,
         allow_redirects: bool = True,
     ) -> cffi_requests.Response:
-        return self._session.post(
-            url,
+        return self._request(
+            "POST", url,
             data=data,
             json=json,
-            headers=self._headers(headers),
+            headers=headers,
             allow_redirects=allow_redirects,
-            impersonate=self.impersonate,
-            timeout=self.timeout,
-            proxies=self._proxies(),
         )
+
+    def _request(self, method: str, url: str, headers=None, **kwargs):
+        try:
+            return self._session.request(
+                method, url, headers=self._headers(headers),
+                impersonate=self.impersonate, timeout=self.timeout,
+                proxies=self._proxies(), **kwargs,
+            )
+        except CurlError as exc:
+            # Do not replay requests here: even GET authorize can send an OTP.
+            raise AuthNetworkError(exc, method, url, self.proxy) from exc
 
     # ── Cookie ───────────────────────────────────────────────
     def get_cookie(self, name: str) -> str:
@@ -87,7 +116,8 @@ class AuthHttpClient:
     def _proxies(self) -> Optional[dict[str, str]]:
         if not self.proxy:
             return None
-        return {"http": self.proxy, "https": self.proxy}
+        proxy = to_curl_proxy_url(self.proxy)
+        return {"http": proxy, "https": proxy}
 
     def close(self) -> None:
         try:

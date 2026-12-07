@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   CheckCircle2,
   ClipboardPaste,
@@ -9,7 +10,7 @@ import {
   FileJson2,
   KeyRound,
   LoaderCircle,
-  LockKeyhole,
+  RefreshCw,
   Search,
   ShieldAlert,
   Trash2,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useAccountStore } from '../stores/account'
+import { useSettingsStore } from '../stores/settings'
 import { cn, formatDate } from '../lib/utils'
 import {
   convertFromAccountRecord,
@@ -39,25 +41,32 @@ interface CredentialConverterProps {
 }
 
 const formats: Array<{ id: ExportFormat; label: string; description: string }> = [
-  { id: 'cpa', label: 'CPA', description: 'CLIProxyAPI auth JSON' },
-  { id: 'sub2api', label: 'sub2api', description: '多账户合并导入 JSON' },
-  { id: 'codex', label: 'Codex', description: '每账户一个 auth.json' },
+  { id: 'cpa', label: 'CPA', description: '适合桌面端与代理工具' },
+  { id: 'sub2api', label: 'sub2api', description: '适合多账户统一导入' },
+  { id: 'codex', label: 'Codex', description: '适合 Codex CLI 使用' },
 ]
 
 const sourceLabels: Record<SourceMode, { label: string; icon: typeof UsersRound }> = {
   library: { label: '账户库', icon: UsersRound },
-  paste: { label: '批量粘贴', icon: ClipboardPaste },
-  session: { label: 'Session Token', icon: KeyRound },
+  paste: { label: '粘贴资料', icon: ClipboardPaste },
+  session: { label: 'Session 登录码', icon: KeyRound },
 }
 
 export function CredentialConverter({ initialAccountId, compact = false }: CredentialConverterProps) {
   const accounts = useAccountStore((state) => state.accounts)
   const saveSessionCredential = useAccountStore((state) => state.saveSessionCredential)
+  const completeOAuthCredentials = useAccountStore((state) => state.completeOAuthCredentials)
   const [source, setSource] = useState<SourceMode>('library')
   const [scope, setScope] = useState<LibraryScope>(initialAccountId ? 'all' : 'available')
   const [group, setGroup] = useState('')
   const [query, setQuery] = useState('')
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(initialAccountId ? [initialAccountId] : []))
+  // 进入独立转换页时默认选中当前可用账户，确保批量导出入口开箱可用；
+  // 账户详情内嵌时仍只选中当前账户，避免改变单账户操作习惯。
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(
+    initialAccountId
+      ? [initialAccountId]
+      : accounts.filter((account) => account.status === 'ready' && account.credentials?.accessToken).map((account) => account.id)
+  ))
   const [manualInput, setManualInput] = useState('')
   const [sessionInput, setSessionInput] = useState('')
   const [sessionItems, setSessionItems] = useState<BatchConversionItem[]>([])
@@ -68,6 +77,8 @@ export function CredentialConverter({ initialAccountId, compact = false }: Crede
   const [activeId, setActiveId] = useState('')
   const [copied, setCopied] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [completingOAuth, setCompletingOAuth] = useState(false)
+  const [oauthProgress, setOAuthProgress] = useState({ current: 0, total: 0 })
 
   useEffect(() => {
     if (initialAccountId) setSelectedIds(new Set([initialAccountId]))
@@ -92,7 +103,7 @@ export function CredentialConverter({ initialAccountId, compact = false }: Crede
         id: account.id,
         label: account.email,
         result,
-        error: result ? undefined : '账户缺少有效的 Access Token',
+        error: result ? account.credentials?.oauthError || undefined : '账户缺少有效的 Access Token',
       }
     }), [accounts, selectedIds])
   const pastedItems = useMemo(() => parseCredentialBatch(manualInput), [manualInput])
@@ -133,11 +144,12 @@ export function CredentialConverter({ initialAccountId, compact = false }: Crede
     setResolvedSessions([])
     const output: BatchConversionItem[] = new Array(tokens.length)
     const resolved: CredentialSessionResult[] = []
+    const proxy = useSettingsStore.getState().importSettings.proxy
     let cursor = 0
     const worker = async () => {
       while (cursor < tokens.length) {
         const index = cursor++
-        const response = await window.electronAPI!.resolveSessionToken(tokens[index])
+        const response = await window.electronAPI!.resolveSessionToken(tokens[index], proxy)
         if (response.success && response.data) resolved.push(response.data)
         const result = response.success && response.data ? convertFromSession(response.data) : null
         output[index] = {
@@ -173,6 +185,52 @@ export function CredentialConverter({ initialAccountId, compact = false }: Crede
   const exportFiles = useMemo(() => createCredentialExportFiles(successful.map((item) => item.result), format), [format, successful])
   const blockedCount = successful.filter((item) => item.result.readiness[format].status === 'blocked').length
   const partialCount = successful.filter((item) => item.result.readiness[format].status === 'partial').length
+  const incompleteOAuthIds = useMemo(() => accounts
+    .filter((account) => {
+      if (!selectedIds.has(account.id) || account.status === 'archived') return false
+      const converted = convertFromAccountRecord(account)
+      return !converted || converted.readiness.cpa.status !== 'ready'
+    })
+    .map((account) => account.id), [accounts, selectedIds])
+
+  const completeSelectedOAuth = async () => {
+    if (!incompleteOAuthIds.length) {
+      toast.success('所选账户的 OAuth 凭证已完整')
+      return
+    }
+    setCompletingOAuth(true)
+    setOAuthProgress({ current: 0, total: incompleteOAuthIds.length })
+    let succeeded = 0
+    const failures: string[] = []
+    try {
+      // Mailbox waiters may run concurrently; the embedded engine separately
+      // caps OpenAI bootstrap/OTP sends, so a slow mailbox never blocks the rest.
+      const concurrency = Math.min(
+        useSettingsStore.getState().importSettings.concurrency,
+        incompleteOAuthIds.length
+      )
+      let cursor = 0
+      const worker = async () => {
+        while (cursor < incompleteOAuthIds.length) {
+          const id = incompleteOAuthIds[cursor++]
+          if (await completeOAuthCredentials(id)) {
+            succeeded += 1
+          } else {
+            const latest = useAccountStore.getState().accounts.find((account) => account.id === id)
+            failures.push(`${latest?.email || id}：${latest?.credentials?.oauthError || '纯协议 OAuth 补全失败'}`)
+          }
+          setOAuthProgress((value) => ({ ...value, current: value.current + 1 }))
+        }
+      }
+      await Promise.all(Array.from({ length: concurrency }, () => worker()))
+      if (succeeded) toast.success(`已补全 ${succeeded} 个账户的 OAuth 凭证`)
+      if (failures.length) {
+        toast.error(failures.length === 1 ? failures[0] : `${failures.length} 个账户未能补全；首个原因：${failures[0]}`)
+      }
+    } finally {
+      setCompletingOAuth(false)
+    }
+  }
 
   const copyResults = async () => {
     if (!exportFiles.length) {
@@ -223,32 +281,33 @@ export function CredentialConverter({ initialAccountId, compact = false }: Crede
       {!compact && (
         <header className="flex items-end justify-between">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-primary">Credential workspace</p>
-            <h1 className="mt-2 text-2xl font-semibold tracking-tight">凭证转换</h1>
-            <p className="mt-2 text-sm text-muted-foreground">统一识别、校验并批量导出 CPA、sub2api 与 Codex 凭证。</p>
+            <p className="text-[11px] font-medium text-slate-500">格式转换与导出</p>
+            <h1 className="mt-1.5 text-2xl font-semibold text-slate-950">凭证转换</h1>
+            <p className="mt-2 text-sm text-muted-foreground">选择账户或粘贴凭证，转换后直接复制或保存。</p>
           </div>
-          <div className="flex items-center gap-2 text-xs text-muted-foreground"><LockKeyhole className="h-4 w-4 text-emerald-600" />手动输入仅在当前页面内存中处理</div>
         </header>
       )}
 
-      <section className="border border-border bg-card">
+      {!compact && <div className="grid grid-cols-[1fr_auto_1fr_auto_1fr] items-center rounded-xl border border-border bg-white p-3"><WorkflowStep number="1" title="选择来源" text="账户库或手动粘贴" active /><ArrowRight className="h-4 w-4 text-slate-300" /><WorkflowStep number="2" title="选择格式" text="设置输出结构" active={successful.length > 0} /><ArrowRight className="h-4 w-4 text-slate-300" /><WorkflowStep number="3" title="导出结果" text="复制或保存文件" active={exportFiles.length > 0} /></div>}
+
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="flex gap-1 bg-secondary p-1">
+          <div className="flex gap-1 rounded-xl bg-secondary p-1">
             {(Object.keys(sourceLabels) as SourceMode[]).map((id) => {
               const Icon = sourceLabels[id].icon
               return <button key={id} onClick={() => setSource(id)} className={cn('flex h-8 items-center gap-2 px-3 text-xs font-medium transition', source === id ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')}><Icon className="h-3.5 w-3.5" />{sourceLabels[id].label}</button>
             })}
           </div>
-          <p className="text-[11px] text-muted-foreground">Access Token 会严格校验 OpenAI claims，Session Token 不再被误识别。</p>
+          <p className="text-[11px] text-muted-foreground">支持账户库批量导出 CPA / sub2api / Codex、批量资料和 Session 登录码</p>
         </div>
 
         {source === 'library' && (
           <div className={cn('grid', compact ? 'grid-cols-1' : 'grid-cols-[320px_1fr]')}>
-            <div className="border-r border-border p-4">
+            <div className="border-r border-border bg-secondary/20 p-4">
               <div className="grid grid-cols-2 gap-2">
                 {([
                   ['available', '当前可用'], ['all', '全部活跃'], ['archived', '归档'], ['group', '按分组'],
-                ] as Array<[LibraryScope, string]>).map(([id, label]) => <button key={id} className={cn('h-8 border text-[11px] font-medium', scope === id ? 'border-primary bg-primary text-white' : 'border-border hover:bg-secondary')} onClick={() => setScope(id)}>{label}</button>)}
+                ] as Array<[LibraryScope, string]>).map(([id, label]) => <button key={id} className={cn('h-8 rounded-lg border text-[11px] font-medium', scope === id ? 'border-primary bg-primary text-white shadow-sm' : 'border-border bg-white hover:bg-secondary')} onClick={() => setScope(id)}>{label}</button>)}
               </div>
               {scope === 'group' && <select className="mt-3 h-9 w-full border border-border bg-background px-2 text-xs" value={group} onChange={(event) => setGroup(event.target.value)}><option value="">选择分组</option>{groups.map((value) => <option key={value}>{value}</option>)}</select>}
               <label className="relative mt-3 block"><Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" /><input className="h-9 w-full border border-border bg-background pl-9 pr-3 text-xs outline-none focus:border-primary" placeholder="搜索账户" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
@@ -263,23 +322,23 @@ export function CredentialConverter({ initialAccountId, compact = false }: Crede
         {source === 'paste' && (
           <div className="p-5">
             <div className="mb-3 flex items-center justify-between"><div><p className="text-xs font-semibold">粘贴一条或多条凭证</p><p className="mt-1 text-[11px] text-muted-foreground">支持 JSON 数组、完整 sub2api JSON、逐行 Access Token，以及 邮箱----Access Token。</p></div>{manualInput && <button className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-red-600" onClick={() => setManualInput('')}><Trash2 className="h-3.5 w-3.5" />清空敏感输入</button>}</div>
-            <textarea className="h-44 w-full resize-none border border-border bg-slate-950 p-4 font-mono text-[11px] leading-6 text-slate-200 outline-none focus:border-primary" value={manualInput} onChange={(event) => setManualInput(event.target.value)} placeholder={'粘贴 Session JSON / CPA / Codex / sub2api JSON\n或每行一个 OpenAI Access Token'} />
+            <textarea className="h-44 w-full resize-none rounded-xl border border-border bg-slate-950 p-4 font-mono text-[11px] leading-6 text-slate-200 outline-none focus:border-primary" value={manualInput} onChange={(event) => setManualInput(event.target.value)} placeholder={'粘贴账户资料或导出 JSON\n也可以每行粘贴一个访问凭证'} />
           </div>
         )}
 
         {source === 'session' && (
           <div className="p-5">
-            <div className="mb-3"><p className="text-xs font-semibold">在线补全 Session Token</p><p className="mt-1 text-[11px] text-muted-foreground">每行一个 Token，也支持粘贴 __Secure-next-auth.session-token=...。仅用于本次换取完整 Session，不会自动保存到账户库。</p></div>
-            <textarea className="h-32 w-full resize-none border border-border bg-background p-4 font-mono text-[11px] leading-6 outline-none focus:border-primary" value={sessionInput} onChange={(event) => setSessionInput(event.target.value)} placeholder="每行一个 GPT Session Token" disabled={resolving} />
-            <div className="mt-3 flex items-center justify-between"><p className="flex items-center gap-2 text-[11px] text-amber-700"><ShieldAlert className="h-3.5 w-3.5" />此操作需要联网；Session Token 与 OAuth Refresh Token 不是同一种凭证。</p><div className="flex gap-2">{resolvedSessions.length > 0 && <button className="flex h-9 items-center gap-2 border border-border px-4 text-xs font-medium disabled:opacity-50" disabled={savingSessions} onClick={() => void saveResolvedSessions()}>{savingSessions ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <UsersRound className="h-4 w-4" />}保存到账户库</button>}<button className="flex h-9 items-center gap-2 bg-slate-900 px-4 text-xs font-semibold text-white disabled:opacity-50" disabled={resolving || !sessionInput.trim()} onClick={() => void resolveSessions()}>{resolving ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}{resolving ? '正在补全' : '获取并转换'}</button></div></div>
+            <div className="mb-3"><p className="text-xs font-semibold">通过 Session 登录码补全账户资料</p><p className="mt-1 text-[11px] text-muted-foreground">每行一个登录码。系统只在本次操作中读取，不会自动保存到账户库。</p></div>
+            <textarea className="h-32 w-full resize-none rounded-xl border border-border bg-background p-4 font-mono text-[11px] leading-6 outline-none focus:border-primary" value={sessionInput} onChange={(event) => setSessionInput(event.target.value)} placeholder="每行一个 Session 登录码" disabled={resolving} />
+            <div className="mt-3 flex items-center justify-between"><p className="flex items-center gap-2 text-[11px] text-amber-700"><ShieldAlert className="h-3.5 w-3.5" />此步骤需要联网验证登录状态</p><div className="flex gap-2">{resolvedSessions.length > 0 && <button className="flex h-9 items-center gap-2 rounded-xl border border-border px-4 text-xs font-medium disabled:opacity-50" disabled={savingSessions} onClick={() => void saveResolvedSessions()}>{savingSessions ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <UsersRound className="h-4 w-4" />}保存到账户库</button>}<button className="flex h-9 items-center gap-2 rounded-xl bg-slate-900 px-4 text-xs font-semibold text-white disabled:opacity-50" disabled={resolving || !sessionInput.trim()} onClick={() => void resolveSessions()}>{resolving ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}{resolving ? '正在检查' : '检查并转换'}</button></div></div>
           </div>
         )}
       </section>
 
-      <section className="border border-border bg-card">
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
           <div className="flex gap-2">{formats.map((item) => <button key={item.id} className={cn('border px-3 py-2 text-left transition', format === item.id ? 'border-slate-900 bg-slate-900 text-white' : 'border-border hover:bg-secondary')} onClick={() => setFormat(item.id)}><span className="block text-xs font-semibold">{item.label}</span><span className={cn('mt-0.5 block text-[9px]', format === item.id ? 'text-slate-300' : 'text-muted-foreground')}>{item.description}</span></button>)}</div>
-          <div className="flex items-center gap-2"><button className="flex h-9 items-center gap-2 border border-border px-3 text-xs font-medium disabled:opacity-40" disabled={!exportFiles.length} onClick={() => void copyResults()}>{copied ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}{copied ? '已复制' : '复制结果'}</button><button className="flex h-9 items-center gap-2 bg-primary px-4 text-xs font-semibold text-white disabled:opacity-40" disabled={!exportFiles.length || exporting} onClick={() => void downloadResults()}>{exporting ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}{exportFiles.length > 1 ? `导出 ZIP · ${exportFiles.length}` : '保存文件'}</button></div>
+          <div className="flex items-center gap-2">{source === 'library' && (format === 'cpa' || format === 'sub2api') && incompleteOAuthIds.length > 0 && <button className="flex h-9 items-center gap-2 border border-amber-300 bg-amber-50 px-3 text-xs font-medium text-amber-800 disabled:opacity-40" disabled={completingOAuth} onClick={() => void completeSelectedOAuth()}>{completingOAuth ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}{completingOAuth ? `正在补全 ${oauthProgress.current}/${oauthProgress.total}` : `补全 OAuth · ${incompleteOAuthIds.length}`}</button>}<button className="flex h-9 items-center gap-2 border border-border px-3 text-xs font-medium disabled:opacity-40" disabled={!exportFiles.length} onClick={() => void copyResults()}>{copied ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}{copied ? '已复制' : `复制${format.toUpperCase()}${successful.length > 1 ? ` · ${successful.length}` : ''}`}</button><button className="flex h-9 items-center gap-2 bg-primary px-4 text-xs font-semibold text-white disabled:opacity-40" disabled={!exportFiles.length || exporting} onClick={() => void downloadResults()}>{exporting ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}{format === 'sub2api' ? '导出 sub2api JSON' : format === 'cpa' ? '批量导出 CPA' : '导出 Codex auth.json'}</button></div>
         </div>
 
         <div className="grid grid-cols-4 divide-x divide-border border-b border-border bg-secondary/30">
@@ -324,6 +383,10 @@ function StatusIcon({ status }: { status: 'ready' | 'partial' | 'blocked' }) {
 
 function Metric({ label, value, tone }: { label: string; value: string; tone?: 'success' | 'warning' | 'danger' }) {
   return <div className="px-5 py-3"><p className="text-[10px] text-muted-foreground">{label}</p><p className={cn('mt-1 text-lg font-semibold tabular-nums', tone === 'success' && 'text-emerald-700', tone === 'warning' && 'text-amber-700', tone === 'danger' && 'text-red-700')}>{value}</p></div>
+}
+
+function WorkflowStep({ number, title, text, active }: { number: string; title: string; text: string; active?: boolean }) {
+  return <div className="flex items-center gap-3 px-3"><span className={cn('grid h-7 w-7 shrink-0 place-items-center rounded-full text-[11px] font-semibold', active ? 'bg-blue-600 text-white' : 'bg-secondary text-muted-foreground')}>{number}</span><span><span className="block text-xs font-semibold text-slate-800">{title}</span><span className="mt-0.5 block text-[10px] text-muted-foreground">{text}</span></span></div>
 }
 
 function Meta({ label, value }: { label: string; value: string }) {

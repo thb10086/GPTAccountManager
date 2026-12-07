@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock3,
   CloudDownload,
   Code2,
@@ -31,28 +32,41 @@ import {
   ShieldCheck,
   UserRound,
   UsersRound,
+  Undo2,
 } from 'lucide-react'
 import { useAccountStore } from '../stores/account'
-import type { AccountRecord } from '../types'
+import { useSettingsStore } from '../stores/settings'
+import type { AccountRecord, PaymentLinkPlan } from '../types'
 import { cn, formatDate, formatRelativeTime, maskSecret } from '../lib/utils'
 import { autoConvert, convertFromAccountRecord, batchConvertToSub2api, type ConversionResult, type ExportFormat } from '../lib/credential-converter'
-import { CredentialConverter } from './CredentialConverter'
+import { ArchiveAccountDialog } from './ArchiveAccountDialog'
 
-type Tab = 'overview' | 'payment' | 'token' | 'credentials' | 'export' | 'cache'
+const CredentialConverter = lazy(() => import('./CredentialConverter').then((module) => ({ default: module.CredentialConverter })))
+const RefundCenter = lazy(() => import('./RefundCenter').then((module) => ({ default: module.RefundCenter })))
+
+type Tab = 'overview' | 'payment' | 'token' | 'credentials' | 'export' | 'cache' | 'refund'
 
 const tabs: { id: Tab; label: string; icon: typeof UserRound }[] = [
-  { id: 'overview', label: '账户概览', icon: UserRound },
-  { id: 'payment', label: '菲区支付', icon: CreditCard },
-  { id: 'token', label: '充值 Token', icon: FileJson2 },
+  { id: 'overview', label: '概览', icon: UserRound },
+  { id: 'payment', label: '支付链接', icon: CreditCard },
+  { id: 'refund', label: '退款与记录', icon: Undo2 },
+  { id: 'token', label: '充值资料', icon: FileJson2 },
   { id: 'credentials', label: '登录凭证', icon: KeyRound },
-  { id: 'export', label: '凭证导出', icon: ArrowDownToLine },
-  { id: 'cache', label: '原始缓存', icon: Database },
+  { id: 'export', label: '导出与转换', icon: ArrowDownToLine },
+  { id: 'cache', label: '账户数据', icon: Database },
+]
+
+const PAYMENT_LINK_PLANS: Array<{ id: PaymentLinkPlan; label: string; price: string; description: string }> = [
+  { id: 'plus', label: 'ChatGPT Plus', price: '基础月付', description: '适合日常使用' },
+  { id: 'pro_x5', label: 'ChatGPT Pro 5x', price: '5 倍额度', description: '适合高频使用' },
+  { id: 'pro_x20', label: 'ChatGPT Pro 20x', price: '20 倍额度', description: '适合重度使用' },
 ]
 
 export function DetailPanel() {
   const [activeTab, setActiveTab] = useState<Tab>('overview')
   const [busyByAccount, setBusyByAccount] = useState<Record<string, 'browser' | 'refresh'>>({})
   const [showEdit, setShowEdit] = useState(false)
+  const [showArchive, setShowArchive] = useState(false)
   const [archiving, setArchiving] = useState(false)
   const accounts = useAccountStore((state) => state.accounts)
   const selectedAccountId = useAccountStore((state) => state.selectedAccountId)
@@ -60,6 +74,7 @@ export function DetailPanel() {
   const archiveAccount = useAccountStore((state) => state.archiveAccount)
   const restoreAccount = useAccountStore((state) => state.restoreAccount)
   const account = accounts.find((item) => item.id === selectedAccountId)
+  const groups = useMemo(() => [...new Set(accounts.map((item) => item.group?.trim()).filter(Boolean) as string[])].sort(), [accounts])
 
   if (!account) return <WelcomeState />
 
@@ -77,7 +92,8 @@ export function DetailPanel() {
     }
     setBusyByAccount((state) => ({ ...state, [targetId]: 'browser' }))
     try {
-      const result = await window.electronAPI.openChatGPTBrowser(targetId, cookie)
+      const proxy = useSettingsStore.getState().importSettings.proxy
+      const result = await window.electronAPI.openChatGPTBrowser(targetId, cookie, proxy)
       if (result.success) toast.success(`${targetEmail} 已打开独立登录窗口`)
       else toast.error(result.error || '浏览器打开失败')
     } catch (error) {
@@ -102,7 +118,13 @@ export function DetailPanel() {
     try {
       const success = await refreshAccount(targetId)
       if (success) toast.success(`${targetEmail} 的凭证和信息已更新`)
-      else toast.error(`${targetEmail} 刷新失败，请查看账户状态`)
+      else {
+        const latest = useAccountStore.getState().accounts.find((item) => item.id === targetId)
+        toast.error(`${targetEmail} 刷新失败`, {
+          description: latest?.error || '请查看账户状态中的详细原因',
+          duration: 8000,
+        })
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : `${targetEmail} 刷新失败`)
     } finally {
@@ -124,15 +146,31 @@ export function DetailPanel() {
     const targetId = account.id
     const targetEmail = account.email
     const restoring = account.status === 'archived'
+    if (!restoring) {
+      setShowArchive(true)
+      return
+    }
     setArchiving(true)
     try {
-      const changed = restoring
-        ? await restoreAccount(targetId)
-        : await archiveAccount(targetId)
-      if (!changed) throw new Error(restoring ? '恢复归档账户失败' : '归档账户失败')
-      toast.success(restoring
-        ? `${targetEmail} 已恢复到活跃列表`
-        : `${targetEmail} 已归档，可在左侧“归档”中恢复`)
+      const changed = await restoreAccount(targetId)
+      if (!changed) throw new Error('恢复归档账户失败')
+      toast.success(`${targetEmail} 已恢复到活跃列表`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '账户状态更新失败')
+    } finally {
+      setArchiving(false)
+    }
+  }
+
+  const confirmArchive = async (metadata: { group?: string; note?: string }) => {
+    const targetId = account.id
+    const targetEmail = account.email
+    setArchiving(true)
+    try {
+      const changed = await archiveAccount(targetId, metadata)
+      if (!changed) throw new Error('归档账户失败')
+      toast.success(`${targetEmail} 已归档，分类与备注已保存`)
+      setShowArchive(false)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '账户状态更新失败')
     } finally {
@@ -144,15 +182,15 @@ export function DetailPanel() {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      <header className="border-b border-border bg-card px-6 pb-0 pt-4">
-        <div className="flex items-start justify-between gap-5">
+      <header className="border-b border-border/80 bg-card px-5 pb-0 pt-5 xl:px-7">
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-white p-4">
           <div className="flex min-w-0 items-center gap-4">
-            <div className="grid h-10 w-10 shrink-0 place-items-center bg-slate-200 text-sm font-semibold text-slate-700">
+            <div className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-blue-100 text-sm font-semibold text-blue-700">
               {(account.accountInfo?.name || account.email).slice(0, 1).toUpperCase()}
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2.5">
-                <h2 className="truncate text-base font-semibold tracking-tight">{account.displayName || account.accountInfo?.name || account.email.split('@')[0]}</h2>
+                <h2 className="truncate text-lg font-semibold tracking-tight text-slate-900">{account.displayName || account.accountInfo?.name || account.email.split('@')[0]}</h2>
                 <PlanBadge plan={account.accountInfo?.planType} />
                 {isArchived && <span className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-500"><Archive className="h-3 w-3" />已归档</span>}
               </div>
@@ -160,28 +198,27 @@ export function DetailPanel() {
                 <span>{account.email}</span>
                 {account.group && <><span className="text-slate-300">·</span><span className="flex items-center gap-1"><Folder className="h-3 w-3" />{account.group}</span></>}
                 <span className="text-slate-300">·</span>
-                <span className="flex items-center gap-1"><Database className="h-3 w-3" />缓存于 {formatRelativeTime(account.updatedAt)}</span>
+                <span className="flex items-center gap-1"><Clock3 className="h-3 w-3" />更新于 {formatRelativeTime(account.updatedAt)}</span>
               </div>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <ActionButton icon={Pencil} label="编辑" onClick={() => setShowEdit(true)} />
+          <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+            <ActionButton icon={Pencil} label="编辑资料" onClick={() => setShowEdit(true)} />
             <ActionButton icon={isArchived ? ArchiveRestore : Archive} label={isArchived ? '恢复' : '归档'} onClick={() => void handleArchiveToggle()} loading={archiving} disabled={Boolean(busyByAccount[account.id])} title={isArchived ? '恢复到活跃列表' : '归档账户，保留全部本地数据'} />
-            <ActionButton icon={RefreshCw} label="刷新" onClick={() => void handleRefresh()} loading={busyByAccount[account.id] === 'refresh'} disabled={isArchived || Boolean(busyByAccount[account.id] && busyByAccount[account.id] !== 'refresh')} title={isArchived ? '请先恢复归档账户' : '将重新请求接口并覆盖本地缓存'} />
-            <ActionButton icon={Globe2} label="登录" onClick={() => void handleOpenBrowser()} loading={busyByAccount[account.id] === 'browser'} primary disabled={isArchived || !account.credentials?.refreshCookie || Boolean(busyByAccount[account.id] && busyByAccount[account.id] !== 'browser')} />
-            <ActionButton icon={CreditCard} label="菲区支付" onClick={() => setActiveTab('payment')} disabled={isArchived || !account.credentials?.accessToken} />
+            <ActionButton icon={RefreshCw} label="更新资料" onClick={() => void handleRefresh()} loading={busyByAccount[account.id] === 'refresh'} disabled={isArchived || Boolean(busyByAccount[account.id] && busyByAccount[account.id] !== 'refresh')} title={isArchived ? '请先恢复归档账户' : '更新登录状态与账户资料'} />
+            <ActionButton icon={Globe2} label="打开账户" onClick={() => void handleOpenBrowser()} loading={busyByAccount[account.id] === 'browser'} primary disabled={isArchived || !account.credentials?.refreshCookie || Boolean(busyByAccount[account.id] && busyByAccount[account.id] !== 'browser')} />
           </div>
         </div>
 
-        <nav className="mt-5 flex items-center gap-1">
+        <nav className="mt-4 flex items-center gap-1 overflow-x-auto">
           {tabs.map((tab) => {
             const Icon = tab.icon
             return (
               <button
                 key={tab.id}
                 className={cn(
-                  'relative flex h-10 items-center gap-2 px-3 text-xs font-medium transition',
+                  'relative flex h-11 shrink-0 items-center gap-2 px-3 text-xs font-medium transition',
                   activeTab === tab.id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground'
                 )}
                 onClick={() => setActiveTab(tab.id)}
@@ -195,13 +232,14 @@ export function DetailPanel() {
         </nav>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto max-w-[1080px]">
+      <div className="flex-1 overflow-y-auto px-5 py-6 xl:px-7">
+        <div className="mx-auto max-w-[1180px]">
           {account.status === 'error' && <ErrorBanner account={account} />}
           {account.status === 'expired' && <ExpiredBanner />}
-          {isArchived && <ArchivedBanner />}
+          {isArchived && <ArchivedBanner archivedAt={account.archivedAt} />}
           {activeTab === 'overview' && <Overview key={account.id} account={account} />}
           {activeTab === 'payment' && <PaymentLinkPanel key={account.id} account={account} />}
+          {activeTab === 'refund' && <Suspense fallback={<p className="text-sm text-slate-500">正在读取退款记录…</p>}><RefundCenter key={account.id} accountId={account.id} /></Suspense>}
           {activeTab === 'token' && <RechargeTokenPanel key={account.id} account={account} />}
           {activeTab === 'credentials' && <CredentialsPanel key={account.id} account={account} />}
           {activeTab === 'export' && <CredentialExportPanel key={account.id} account={account} />}
@@ -209,20 +247,23 @@ export function DetailPanel() {
         </div>
       </div>
       {showEdit && <EditAccountDialog account={account} onClose={() => setShowEdit(false)} />}
+      {showArchive && <ArchiveAccountDialog account={account} groups={groups} archiving={archiving} onCancel={() => setShowArchive(false)} onConfirm={(metadata) => void confirmArchive(metadata)} />}
     </div>
   )
 }
 
 function PaymentLinkPanel({ account }: { account: AccountRecord }) {
   const [creating, setCreating] = useState(false)
+  const [selectedPlan, setSelectedPlan] = useState<PaymentLinkPlan>('plus')
   const createPaymentLink = useAccountStore((state) => state.createPaymentLink)
   const links = account.paymentLinks || []
+  const selectedPlanInfo = PAYMENT_LINK_PLANS.find((plan) => plan.id === selectedPlan)!
 
   const generate = async () => {
     setCreating(true)
     try {
-      const link = await createPaymentLink(account.id)
-      toast.success('菲律宾区支付链接已生成')
+      const link = await createPaymentLink(account.id, { plan: selectedPlan, region: 'PH' })
+      toast.success(`${paymentPlanLabel(link.plan)} 菲律宾区支付链接已生成`)
       if (link.warning) toast.warning(link.warning)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '支付链接生成失败')
@@ -239,25 +280,28 @@ function PaymentLinkPanel({ account }: { account: AccountRecord }) {
 
   return (
     <div className="space-y-5">
-      <section className="border border-border bg-card">
-        <div className="grid grid-cols-[1fr_320px]">
-          <div className="border-r border-border p-5">
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+        <div className="grid grid-cols-1 xl:grid-cols-[1fr_320px]">
+          <div className="border-b border-border p-5 xl:border-b-0 xl:border-r">
             <div className="flex items-center gap-3">
-              <div className="grid h-9 w-9 place-items-center border border-border bg-secondary text-slate-700">
+              <div className="grid h-10 w-10 place-items-center rounded-lg bg-amber-50 text-amber-700 ring-1 ring-amber-200">
                 <CreditCard className="h-4 w-4" />
               </div>
               <div>
-                <h3 className="text-sm font-semibold">菲律宾区 Checkout</h3>
-                <p className="mt-1 text-xs text-muted-foreground">创建新的 ChatGPT Plus 月付支付会话</p>
+                <h3 className="text-sm font-semibold">菲律宾区订阅支付</h3>
+                <p className="mt-1 text-xs text-muted-foreground">选择规格后，为当前账户创建官方结账链接</p>
               </div>
             </div>
+            <div className="mt-6 grid grid-cols-3 gap-3">
+              {PAYMENT_LINK_PLANS.map((plan) => <button key={plan.id} className={cn('rounded-xl border p-3 text-left transition', selectedPlan === plan.id ? 'border-blue-400 bg-blue-50 ring-1 ring-blue-100' : 'border-border bg-white hover:border-blue-200')} onClick={() => setSelectedPlan(plan.id)}><div className="flex items-center justify-between"><span className="text-xs font-semibold text-slate-800">{plan.label}</span>{selectedPlan === plan.id && <Check className="h-3.5 w-3.5 text-blue-600" />}</div><p className="mt-2 text-[10px] font-medium text-blue-700">{plan.price}</p><p className="mt-1 text-[9px] text-muted-foreground">{plan.description}</p></button>)}
+            </div>
             <dl className="mt-6 grid grid-cols-3 border-y border-border py-4">
-              <PaymentSpec label="套餐" value="ChatGPT Plus" />
+              <PaymentSpec label="套餐" value={selectedPlanInfo.label} />
               <PaymentSpec label="地区" value="PH · Philippines" />
               <PaymentSpec label="币种" value="PHP" />
             </dl>
             <p className="mt-4 text-xs leading-5 text-muted-foreground">
-              系统先向 ChatGPT 创建 Checkout Session，再获取 Stripe 托管地址。链接包含账户专属会话，请勿发送给无关人员。
+              链接与当前账户绑定，生成后可复制给付款人，或直接在默认浏览器中打开。
             </p>
           </div>
           <div className="flex flex-col justify-between bg-slate-50 p-5">
@@ -267,21 +311,22 @@ function PaymentLinkPanel({ account }: { account: AccountRecord }) {
                 <li>每次生成一个新的支付会话</li>
                 <li>建议生成后 30 分钟内使用</li>
                 <li>仅创建订单，不会自动扣款</li>
+                <li>升级套餐请前往“充值”模块选择</li>
               </ul>
             </div>
             <button
-              className="mt-6 flex h-10 items-center justify-center gap-2 bg-primary px-4 text-xs font-semibold text-primary-foreground transition hover:bg-primary/90 disabled:opacity-50"
+              className="mt-6 flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
               disabled={creating || account.status === 'archived' || !account.credentials?.accessToken}
               onClick={() => void generate()}
             >
               {creating ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
-              {creating ? '正在创建…' : '生成菲区支付链接'}
+              {creating ? '正在创建…' : `创建 ${selectedPlanInfo.label} 链接`}
             </button>
           </div>
         </div>
       </section>
 
-      <section className="border border-border bg-card">
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
         <div className="flex items-center justify-between border-b border-border px-5 py-4">
           <div>
             <h3 className="text-sm font-semibold">链接记录</h3>
@@ -302,21 +347,21 @@ function PaymentLinkPanel({ account }: { account: AccountRecord }) {
                       <span className={cn('border px-1.5 py-0.5 text-[10px] font-medium', expired ? 'border-slate-200 text-slate-400' : 'border-emerald-200 bg-emerald-50 text-emerald-700')}>
                         {expired ? '已过期' : '可使用'}
                       </span>
-                      <span className="text-xs font-medium">Plus · PH / PHP</span>
+                      <span className="text-xs font-medium">{paymentPlanLabel(link.plan)} · {link.region} / {link.currency}</span>
                       <span className="text-[10px] text-muted-foreground">{link.source === 'stripe_hosted' ? 'Stripe 托管页' : 'ChatGPT 支付页'}</span>
                     </div>
-                    <p className="mt-2 truncate font-mono text-[11px] text-slate-500">{link.url}</p>
+                    <p className="mt-2 truncate text-[11px] font-medium text-slate-500">支付地址 · {safeHostname(link.url)}</p>
                     <div className="mt-1.5 flex gap-4 text-[10px] text-muted-foreground">
                       <span>创建：{formatDate(link.createdAt)}</span>
                       <span>有效期：{formatDate(link.expiresAt)}</span>
                     </div>
-                    {link.warning && <p className="mt-2 text-[10px] text-amber-700">{link.warning}</p>}
+                    {link.warning && <p className="mt-2 text-[10px] text-amber-700">支付服务返回了补充提示，请使用前确认链接状态。</p>}
                   </div>
                   <div className="flex gap-2">
-                    <button className="flex h-8 items-center gap-1.5 border border-border px-3 text-[11px] font-medium hover:bg-secondary" onClick={() => void copyText(link.url, '支付链接已复制')}>
+                    <button className="flex h-8 items-center gap-1.5 rounded-lg border border-border px-3 text-[11px] font-medium hover:bg-secondary" onClick={() => void copyText(link.url, '支付链接已复制')}>
                       <Copy className="h-3.5 w-3.5" />复制链接
                     </button>
-                    <button className="flex h-8 items-center gap-1.5 bg-slate-900 px-3 text-[11px] font-medium text-white hover:bg-slate-800" onClick={() => void open(link.url)} disabled={expired}>
+                    <button className="flex h-8 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-[11px] font-medium text-white hover:bg-slate-800" onClick={() => void open(link.url)} disabled={expired}>
                       <ExternalLink className="h-3.5 w-3.5" />浏览器打开
                     </button>
                   </div>
@@ -334,34 +379,40 @@ function PaymentSpec({ label, value }: { label: string; value: string }) {
   return <div className="px-3 first:pl-0"><dt className="text-[10px] uppercase tracking-wide text-muted-foreground">{label}</dt><dd className="mt-1.5 text-xs font-semibold text-slate-800">{value}</dd></div>
 }
 
+function paymentPlanLabel(plan: PaymentLinkPlan | string) {
+  return PAYMENT_LINK_PLANS.find((item) => item.id === plan)?.label || plan
+}
+
 function Overview({ account }: { account: AccountRecord }) {
   const info = account.accountInfo
-  if (!info) return <MissingData />
+  if (!info) return <PendingOverview account={account} />
+  const codexOnly = Boolean(account.credentials?.oauthAccessToken && !account.credentials.accessToken)
   const expiresSoon = info.expiresAt && Date.parse(info.expiresAt) - Date.now() < 24 * 60 * 60 * 1000
 
   return (
     <div className="space-y-5">
-      <section className="grid grid-cols-4 divide-x divide-border border border-border bg-card">
+      <section className="grid grid-cols-2 gap-4 xl:grid-cols-4">
         <Metric icon={BadgeCheck} label="当前套餐" value={(info.planType || 'free').toUpperCase()} tone="primary" />
         <Metric icon={ShieldCheck} label="邮箱状态" value={info.emailVerified ? '已验证' : '未验证'} tone={info.emailVerified ? 'success' : 'warning'} />
-        <Metric icon={CalendarClock} label="Token 有效期" value={info.expiresAt ? formatRelativeTime(info.expiresAt) : '未知'} tone={expiresSoon ? 'warning' : 'default'} />
-        <Metric icon={CloudDownload} label="数据来源" value="本地缓存" sub="打开页面不会请求接口" />
+        <Metric icon={CalendarClock} label="访问凭证有效期" value={info.expiresAt ? formatRelativeTime(info.expiresAt) : '未知'} tone={expiresSoon ? 'warning' : 'default'} />
+        <Metric icon={CloudDownload} label={codexOnly ? '凭证类型' : '资料状态'} value={codexOnly ? 'Codex OAuth' : '已有缓存'} sub={codexOnly ? '已通过 RT 刷新，可查询 Codex 额度' : '查看时不会重新请求'} />
       </section>
 
-      <section className="border border-border bg-card p-5">
-        <SectionTitle title="基础信息" subtitle="导入账户时获取并保存的快照" />
+      <section className="rounded-2xl border border-border bg-card p-5 shadow-sm">
+        <SectionTitle title="账户资料" subtitle="导入或更新时获取的数据" />
         <div className="mt-5 grid grid-cols-2 gap-x-10 gap-y-5">
           <InfoRow icon={Mail} label="登录邮箱" value={info.email || account.email} copy />
           <InfoRow icon={UserRound} label="显示名称" value={info.name || '未返回'} />
-          <InfoRow icon={UserRound} label="用户 ID" value={info.userId || '未返回'} mono copy />
-          <InfoRow icon={UsersRound} label="账户 ID" value={info.accountId || '未返回'} mono copy />
-          <InfoRow icon={Clock3} label="Token 签发时间" value={formatDate(info.issuedAt)} />
-          <InfoRow icon={CalendarClock} label="Token 过期时间" value={formatDate(info.expiresAt)} />
+          <InfoRow icon={UserRound} label="用户标识" value={info.userId || '暂未获取'} mono copy />
+          <InfoRow icon={UsersRound} label="账户标识" value={info.accountId || '暂未获取'} mono copy />
+          <InfoRow icon={Clock3} label="登录资料生成时间" value={formatDate(info.issuedAt)} />
+          <InfoRow icon={CalendarClock} label="访问凭证有效期" value={formatDate(info.expiresAt)} />
         </div>
-        {(account.displayName || account.group || account.note) && (
+        {(account.displayName || account.group || account.note || account.archivedAt) && (
           <div className="mt-5 grid grid-cols-2 gap-3 border-t border-border pt-4">
             <CompactMetric label="账户别名" value={account.displayName || '—'} small />
             <CompactMetric label="所属分组" value={account.group || '未分组'} small />
+            {account.archivedAt && <CompactMetric label="归档时间" value={formatDate(account.archivedAt)} small />}
             {account.note && (
               <div className="col-span-2 rounded-xl bg-secondary/60 p-3">
                 <p className="text-[10px] text-muted-foreground">运营备注</p>
@@ -373,21 +424,22 @@ function Overview({ account }: { account: AccountRecord }) {
       </section>
 
       <section className="grid grid-cols-2 gap-4">
-        <div className="border border-border bg-card p-5">
-          <SectionTitle title="凭证完整度" subtitle="本地生成充值 Token 所需字段" />
+        <div className="rounded-2xl border border-border bg-card p-5 shadow-sm">
+          <SectionTitle title="功能准备度" subtitle="确认常用操作是否已经就绪" />
           <div className="mt-4 space-y-3">
-            <Completeness label="Access Token" ready={Boolean(account.credentials?.accessToken)} />
-            <Completeness label="Session Cookie" ready={Boolean(account.credentials?.refreshCookie)} />
+            <Completeness label="Web 账户访问" ready={Boolean(account.credentials?.accessToken)} />
+            <Completeness label="浏览器登录" ready={Boolean(account.credentials?.refreshCookie)} />
+            {codexOnly && <Completeness label="Codex OAuth" ready />}
             <Completeness label="账户身份信息" ready={Boolean(info.userId && info.accountId)} />
-            <Completeness label="充值 Token" ready={Boolean(account.rechargeToken)} />
+            <Completeness label="充值资料" ready={Boolean(account.rechargeToken)} />
           </div>
         </div>
-        <div className="border border-border bg-card p-5">
-          <SectionTitle title="导入服务计费" subtitle="本次获取凭证时返回的额度信息" />
+        <div className="rounded-2xl border border-border bg-card p-5 shadow-sm">
+          <SectionTitle title="本次导入" subtitle="导入时间与服务用量记录" />
           <div className="mt-4 grid grid-cols-2 gap-3">
             <CompactMetric label="本次消耗" value={formatNumber(account.credentials?.billingInfo?.chargedCredits)} />
             <CompactMetric label="剩余额度" value={formatNumber(account.credentials?.billingInfo?.creditsBalance)} />
-            <CompactMetric label="接口单价" value={formatNumber(account.credentials?.billingInfo?.unitPrice)} />
+            <CompactMetric label="单次价格" value={formatNumber(account.credentials?.billingInfo?.unitPrice)} />
             <CompactMetric label="导入时间" value={formatDate(account.importedAt)} small />
           </div>
         </div>
@@ -395,7 +447,7 @@ function Overview({ account }: { account: AccountRecord }) {
 
       {info.warnings && info.warnings.length > 0 && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-          <div className="flex gap-2"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><div><p className="font-semibold">部分远端信息获取失败，已使用 Token 声明补全</p><p className="mt-1 text-amber-700">{info.warnings.join('；')}</p></div></div>
+          <div className="flex gap-2"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><div><p className="font-semibold">部分资料暂未同步完整</p><p className="mt-1 text-amber-700">核心功能仍可继续使用；详细原因可在“账户数据”中查看。</p></div></div>
         </div>
       )}
     </div>
@@ -404,6 +456,7 @@ function Overview({ account }: { account: AccountRecord }) {
 
 function RechargeTokenPanel({ account }: { account: AccountRecord }) {
   const [copied, setCopied] = useState(false)
+  const [showPreview, setShowPreview] = useState(false)
   const token = account.rechargeToken
   const json = useMemo(() => token ? JSON.stringify(token, null, 2) : '', [token])
 
@@ -418,22 +471,26 @@ function RechargeTokenPanel({ account }: { account: AccountRecord }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-start justify-between border border-border bg-card p-4">
-        <div>
-          <h3 className="text-sm font-semibold">充值 Token</h3>
-          <p className="mt-1 max-w-2xl text-xs leading-5 text-muted-foreground">导入时已生成并加密保存。格式兼容现有充值项目，复制不会发起网络请求。</p>
+      <div className="flex items-start justify-between rounded-xl border border-emerald-200 bg-emerald-50/50 p-5">
+        <div className="flex gap-4">
+          <div className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-emerald-100 text-emerald-700"><ShieldCheck className="h-5 w-5" /></div>
+          <div>
+          <h3 className="text-sm font-semibold text-slate-900">充值资料已就绪</h3>
+          <p className="mt-1 max-w-2xl text-xs leading-5 text-muted-foreground">已根据当前账户在本地生成，可以直接复制到充值工具中使用。</p>
+          <div className="mt-3 flex gap-2 text-[10px]"><span className="rounded-full bg-white px-2 py-1 text-slate-600 ring-1 ring-emerald-100">{token.account.planType || 'free'} 套餐</span><span className="rounded-full bg-white px-2 py-1 text-slate-600 ring-1 ring-emerald-100">有效至 {formatDate(token.expires)}</span></div>
+          </div>
         </div>
-        <button className="flex h-9 shrink-0 items-center gap-2 border border-slate-800 bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800" onClick={() => void copy()}>
-          {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}{copied ? '已复制' : '复制完整 JSON'}
+        <button className="flex h-10 shrink-0 items-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700" onClick={() => void copy()}>
+          {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}{copied ? '已复制' : '复制充值资料'}
         </button>
       </div>
 
-      <section className="overflow-hidden border border-border bg-slate-950">
-        <div className="flex items-center justify-between border-b border-white/10 px-5 py-3 text-xs text-slate-300">
-          <span className="flex items-center gap-2"><Code2 className="h-3.5 w-3.5" />session.json</span>
-          <span>{new Blob([json]).size.toLocaleString()} bytes</span>
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+        <div className="flex items-center justify-between px-5 py-4">
+          <div><p className="text-xs font-semibold">资料预览</p><p className="mt-1 text-[10px] text-muted-foreground">敏感内容默认隐藏，可按需查看或复制</p></div>
+          <button className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-[11px] font-medium hover:bg-secondary" onClick={() => setShowPreview((value) => !value)}>{showPreview ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}{showPreview ? '隐藏详细内容' : '查看详细内容'}</button>
         </div>
-        <pre className="max-h-[560px] overflow-auto p-5 font-mono text-[11px] leading-6 text-slate-300">{json}</pre>
+        {showPreview ? <pre className="max-h-[520px] overflow-auto border-t border-border bg-slate-950 p-5 font-mono text-[11px] leading-6 text-slate-300">{json}</pre> : <div className="border-t border-border bg-secondary/30 p-5"><div className="space-y-3 rounded-xl border border-dashed border-slate-200 bg-white p-4 font-mono text-[11px] text-slate-400"><p>{`{ "user": "${token.user.email}",`}</p><p>{`  "accessToken": "${maskSecret(token.accessToken)}",`}</p><p>{`  "sessionToken": "${maskSecret(token.sessionToken)}" }`}</p></div></div>}
       </section>
     </div>
   )
@@ -444,23 +501,20 @@ function CredentialsPanel({ account }: { account: AccountRecord }) {
   const credentials = account.credentials
   if (!credentials) return <MissingData />
   const values = [
-    ['Access Token', credentials.accessToken],
-    ['Session Cookie', credentials.refreshCookie],
-    ['Platform API Key', credentials.apiKey],
+    ['访问凭证', credentials.accessToken, '用于读取账户资料与创建支付链接'],
+    ['登录会话', credentials.refreshCookie, '用于打开已登录账户与快速更新'],
+    ['平台密钥', credentials.apiKey, '第三方服务可能提供的额外凭证'],
   ] as const
 
   return (
     <div className="space-y-4">
-      <div className="border border-border bg-secondary/40 px-4 py-3 text-xs leading-5 text-muted-foreground">
-        这些凭证已随账户库加密保存。仅在你需要调试或接入其他工具时查看、复制，请勿发送给不受信任的人。
-      </div>
-      {values.map(([label, value]) => value && (
-        <section key={label} className="overflow-hidden border border-border bg-card">
-          <div className="flex items-center justify-between border-b border-border px-5 py-3">
-            <div className="flex items-center gap-2 text-xs font-semibold"><KeyRound className="h-3.5 w-3.5 text-muted-foreground" />{label}</div>
+      {values.map(([label, value, description]) => value && (
+        <section key={label} className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm transition hover:shadow-md">
+          <div className="flex items-center justify-between border-b border-border/70 px-5 py-4">
+            <div className="flex items-center gap-3"><div className="grid h-9 w-9 place-items-center rounded-lg bg-blue-50 text-blue-700"><KeyRound className="h-4 w-4" /></div><div><p className="text-xs font-semibold">{label}</p><p className="mt-1 text-[10px] text-muted-foreground">{description}</p></div></div>
             <div className="flex gap-1">
               <IconButton icon={revealed[label] ? EyeOff : Eye} title={revealed[label] ? '隐藏' : '显示'} onClick={() => setRevealed((state) => ({ ...state, [label]: !state[label] }))} />
-              <IconButton icon={Copy} title="复制" onClick={() => void copyText(value, `${label} 已复制`)} />
+              <button className="flex h-8 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-[11px] font-medium text-white hover:bg-slate-800" onClick={() => void copyText(value, `${label}已复制`)}><Copy className="h-3.5 w-3.5" />复制</button>
             </div>
           </div>
           <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all bg-secondary/30 px-5 py-4 font-mono text-[11px] leading-6 text-slate-600">{revealed[label] ? value : maskSecret(value)}</pre>
@@ -471,7 +525,7 @@ function CredentialsPanel({ account }: { account: AccountRecord }) {
 }
 
 function CredentialExportPanel({ account }: { account: AccountRecord }) {
-  return <CredentialConverter initialAccountId={account.id} compact />
+  return <Suspense fallback={<div className="flex min-h-52 items-center justify-center gap-2 rounded-2xl border border-border bg-card text-xs text-muted-foreground"><LoaderCircle className="h-4 w-4 animate-spin" />正在打开转换工具…</div>}><CredentialConverter initialAccountId={account.id} compact /></Suspense>
 }
 
 // 保留旧组件实现一段版本周期，便于历史数据回归；生产界面统一使用上方共享工作区。
@@ -658,7 +712,7 @@ function LegacyCredentialExportPanel({ account }: { account: AccountRecord }) {
                 <p className="font-semibold">注意事项</p>
                 <ul className="mt-1 list-inside list-disc space-y-0.5 text-amber-700">
                   {result.meta.idTokenSynthetic && <li>id_token 为合成占位值（cpa_synthetic），不包含真实 OpenAI 签名</li>}
-                  <li>Web Session 不含 OAuth refresh_token，Access Token 过期后需重新登录获取</li>
+                  <li>Web Session 可快速续签 Access Token；只有 Session 失效后才需要重新登录</li>
                   <li>导出结果含敏感凭证，请勿发送给不受信任的人</li>
                 </ul>
               </div>
@@ -691,28 +745,40 @@ function LegacyCredentialExportPanel({ account }: { account: AccountRecord }) {
 
 function RawCachePanel({ account }: { account: AccountRecord }) {
   const cache = JSON.stringify({ accountInfo: account.accountInfo, billingInfo: account.credentials?.billingInfo, importedAt: account.importedAt, updatedAt: account.updatedAt }, null, 2)
+  const info = account.accountInfo
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div><h3 className="text-sm font-semibold">原始账户快照</h3><p className="mt-1 text-xs text-muted-foreground">仅展示非凭证类缓存，便于排查字段。</p></div>
-        <button className="flex h-9 items-center gap-2 border border-border bg-card px-4 text-xs font-medium hover:bg-secondary" onClick={() => void copyText(cache, '原始缓存已复制')}><Copy className="h-3.5 w-3.5" />复制缓存</button>
+      <div><h3 className="text-base font-semibold">账户数据</h3><p className="mt-1 text-xs text-muted-foreground">查看已保存在本机的身份、套餐与同步记录。</p></div>
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+        <DataSummary icon={UserRound} title="身份信息" rows={[["邮箱", info?.email || account.email], ["显示名称", info?.name || '暂未获取'], ["账户标识", info?.accountId || '暂未获取']]} />
+        <DataSummary icon={BadgeCheck} title="套餐信息" rows={[["当前套餐", info?.planType || '未知'], ["邮箱状态", info?.emailVerified ? '已验证' : '未验证'], ["有效期", formatDate(info?.expiresAt)]]} />
+        <DataSummary icon={RefreshCw} title="同步记录" rows={[["最近更新", formatDate(account.updatedAt)], ["首次导入", formatDate(account.importedAt)], ["数据状态", account.status === 'ready' ? '可正常使用' : statusFriendly(account.status)]]} />
       </div>
-      <pre className="max-h-[620px] overflow-auto border border-border bg-slate-950 p-5 font-mono text-[11px] leading-6 text-slate-300">{cache}</pre>
+      <details className="group overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-5 py-4"><div><p className="text-xs font-semibold">高级数据</p><p className="mt-1 text-[10px] text-muted-foreground">用于排查数据字段，日常使用无需展开</p></div><ChevronDown className="h-4 w-4 text-muted-foreground transition group-open:rotate-180" /></summary>
+        <div className="flex justify-end border-t border-border bg-secondary/40 px-4 py-2"><button className="flex h-8 items-center gap-2 rounded-lg border border-border bg-white px-3 text-[11px] font-medium hover:bg-secondary" onClick={() => void copyText(cache, '账户数据已复制')}><Copy className="h-3.5 w-3.5" />复制数据</button></div>
+        <pre className="max-h-[480px] overflow-auto bg-slate-950 p-5 font-mono text-[11px] leading-6 text-slate-300">{cache}</pre>
+      </details>
     </div>
   )
 }
 
+function DataSummary({ icon: Icon, title, rows }: { icon: typeof UserRound; title: string; rows: Array<[string, string]> }) {
+  return <section className="rounded-xl border border-border bg-card p-5"><div className="flex items-center gap-3"><div className="grid h-9 w-9 place-items-center rounded-lg bg-blue-50 text-blue-600"><Icon className="h-4 w-4" /></div><h4 className="text-xs font-semibold">{title}</h4></div><div className="mt-4 space-y-3">{rows.map(([label, value]) => <div key={label} className="flex items-start justify-between gap-3 text-[11px]"><span className="text-muted-foreground">{label}</span><span className="max-w-[65%] truncate text-right font-medium text-slate-700">{value}</span></div>)}</div></section>
+}
+
 function WelcomeState() {
   return (
-    <div className="flex h-full items-center justify-center overflow-y-auto p-10">
-      <div className="w-full max-w-xl border border-border bg-card">
-        <div className="border-b border-border px-6 py-5">
-          <h2 className="text-base font-semibold">未选择账户</h2>
-          <p className="mt-1 text-xs text-muted-foreground">从左侧选择账户，或先导入一批账户。</p>
+    <div className="flex h-full items-center justify-center overflow-y-auto bg-[#f6f7f9] p-10">
+      <div className="w-full max-w-xl overflow-hidden rounded-xl border border-border bg-card">
+        <div className="border-b border-border px-6 py-6 text-center">
+          <div className="mx-auto grid h-11 w-11 place-items-center rounded-lg bg-blue-50 text-blue-600"><UsersRound className="h-5 w-5" /></div>
+          <h2 className="mt-4 text-base font-semibold">选择一个账户开始</h2>
+          <p className="mt-1 text-xs text-muted-foreground">账户详情、支付链接和充值资料都会显示在这里。</p>
         </div>
         <div className="divide-y divide-border">
-          <WelcomeRow number="01" title="导入账户" text="获取凭证和账户快照，并写入本地加密存储。" />
-          <WelcomeRow number="02" title="日常使用" text="查看缓存信息、生成充值 Token 或直接登录。" />
+          <WelcomeRow number="01" title="导入账户" text="添加账户后，资料和登录信息会保留在账户列表中。" />
+          <WelcomeRow number="02" title="日常使用" text="查看账户资料、准备充值信息或直接打开账户。" />
           <WelcomeRow number="03" title="创建支付" text="为可用账户生成菲律宾区 Plus 支付链接。" />
         </div>
       </div>
@@ -727,6 +793,8 @@ function EditAccountDialog({ account, onClose }: { account: AccountRecord; onClo
   const [group, setGroup] = useState(account.group || '')
   const [note, setNote] = useState(account.note || '')
   const [password, setPassword] = useState('')
+  const [mailboxPassword, setMailboxPassword] = useState('')
+  const [openaiPassword, setOpenaiPassword] = useState('')
   const [saving, setSaving] = useState(false)
   const groups = [...new Set(accounts.map((item) => item.group?.trim()).filter(Boolean) as string[])].sort()
 
@@ -740,7 +808,7 @@ function EditAccountDialog({ account, onClose }: { account: AccountRecord; onClo
 
   const save = async () => {
     setSaving(true)
-    await updateAccountMetadata(account.id, { displayName, group, note, password })
+    await updateAccountMetadata(account.id, { displayName, group, note, password, mailboxPassword, openaiPassword })
     setSaving(false)
     toast.success('账户资料已保存到本地')
     onClose()
@@ -767,9 +835,13 @@ function EditAccountDialog({ account, onClose }: { account: AccountRecord; onClo
           <EditField label="运营备注" icon={MessageSquareText}>
             <textarea className="h-20 w-full resize-none rounded-xl border border-border bg-background p-3 text-xs leading-5 outline-none focus:border-primary/40 focus:ring-4 focus:ring-primary/5" placeholder="记录账户来源、用途或注意事项…" value={note} onChange={(event) => setNote(event.target.value)} />
           </EditField>
-          <EditField label="更新密码" icon={KeyRound} hint="留空则保持原密码；修改后建议点击“重新获取”验证">
-            <input className="h-10 w-full rounded-xl border border-border bg-background px-3 text-xs outline-none focus:border-primary/40 focus:ring-4 focus:ring-primary/5" type="password" placeholder="不修改" value={password} onChange={(event) => setPassword(event.target.value)} />
-          </EditField>
+          <details className="group overflow-hidden rounded-xl border border-border bg-secondary/30">
+            <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3"><span className="flex items-center gap-2 text-xs font-semibold text-slate-700"><KeyRound className="h-3.5 w-3.5 text-muted-foreground" />登录信息 <span className="font-normal text-muted-foreground">· 仅在需要更换密码时编辑</span></span><ChevronDown className="h-4 w-4 text-muted-foreground transition group-open:rotate-180" /></summary>
+            <div className="space-y-4 border-t border-border bg-white p-4">
+              <EditField label="主密码" icon={KeyRound} hint="兼容旧账户；留空保持不变"><input className="h-10 w-full rounded-xl border border-border bg-background px-3 text-xs outline-none focus:border-primary/40 focus:ring-4 focus:ring-primary/5" type="password" placeholder="不修改" value={password} onChange={(event) => setPassword(event.target.value)} /></EditField>
+              <div className="grid grid-cols-2 gap-3"><EditField label="邮箱密码" icon={Mail} hint="用于接收登录验证码"><input className="h-10 w-full rounded-lg border border-border bg-background px-3 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" type="password" placeholder={account.mailboxPassword ? '已保存' : '未单独保存'} value={mailboxPassword} onChange={(event) => setMailboxPassword(event.target.value)} /></EditField><EditField label="GPT 密码" icon={KeyRound} hint="可选"><input className="h-10 w-full rounded-lg border border-border bg-background px-3 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" type="password" placeholder={account.openaiPassword ? '已保存' : '可以留空'} value={openaiPassword} onChange={(event) => setOpenaiPassword(event.target.value)} /></EditField></div>
+            </div>
+          </details>
         </div>
         <div className="flex justify-end gap-2 border-t border-border bg-secondary/40 px-6 py-4">
           <button className="h-9 rounded-xl px-4 text-xs font-medium text-muted-foreground hover:bg-secondary disabled:opacity-50" onClick={onClose} disabled={saving}>取消</button>
@@ -789,16 +861,17 @@ function WelcomeRow({ number, title, text }: { number: string; title: string; te
 }
 
 function ActionButton({ icon: Icon, label, onClick, loading, primary, disabled, title }: { icon: typeof UserRound; label: string; onClick: () => void; loading?: boolean; primary?: boolean; disabled?: boolean; title?: string }) {
-  return <button className={cn('flex h-8 items-center gap-1.5 border px-3 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45', primary ? 'border-slate-900 bg-slate-900 text-white hover:bg-slate-800' : 'border-border bg-card text-slate-700 hover:bg-secondary')} onClick={onClick} disabled={disabled || loading} title={title}>{loading ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Icon className="h-3.5 w-3.5" />}{label}</button>
+  return <button className={cn('flex h-10 items-center gap-2 rounded-lg border px-3.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45', primary ? 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700' : 'border-border bg-card text-slate-700 hover:border-slate-300 hover:bg-slate-50')} onClick={onClick} disabled={disabled || loading} title={title}>{loading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Icon className="h-4 w-4" />}{label}</button>
 }
 
 function PlanBadge({ plan }: { plan?: string }) {
   const value = (plan || 'unknown').toLowerCase()
-  return <span className={cn('rounded-lg border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide', value === 'plus' && 'border-violet-200 bg-violet-50 text-violet-700', value === 'pro' && 'border-amber-200 bg-amber-50 text-amber-700', value === 'free' && 'border-slate-200 bg-slate-50 text-slate-600', value === 'unknown' && 'border-slate-200 text-slate-400')}>{value}</span>
+  const label = value === 'unknown' ? '待识别' : value.toUpperCase()
+  return <span className={cn('rounded border px-2 py-0.5 text-[10px] font-bold tracking-wide', value === 'plus' && 'border-blue-200 bg-blue-50 text-blue-700', value === 'pro' && 'border-amber-200 bg-amber-50 text-amber-700', value === 'free' && 'border-slate-200 bg-slate-50 text-slate-600', value === 'unknown' && 'border-slate-200 bg-slate-50 text-slate-500')}>{label}</span>
 }
 
 function Metric({ icon: Icon, label, value, sub, tone = 'default' }: { icon: typeof UserRound; label: string; value: string; sub?: string; tone?: 'default' | 'primary' | 'success' | 'warning' }) {
-  return <div className="min-w-0 p-4"><div className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-wide text-muted-foreground"><Icon className={cn('h-3.5 w-3.5', tone === 'primary' && 'text-primary', tone === 'success' && 'text-emerald-600', tone === 'warning' && 'text-amber-600')} />{label}</div><p className="mt-2 truncate text-sm font-semibold">{value}</p>{sub && <p className="mt-1 truncate text-[10px] text-muted-foreground">{sub}</p>}</div>
+  return <div className="min-w-0 rounded-xl border border-border bg-card p-4"><div className="flex items-center gap-3"><div className={cn('grid h-9 w-9 place-items-center rounded-lg bg-slate-100 text-slate-500', tone === 'primary' && 'bg-blue-50 text-blue-600', tone === 'success' && 'bg-emerald-50 text-emerald-600', tone === 'warning' && 'bg-amber-50 text-amber-600')}><Icon className="h-4 w-4" /></div><div className="min-w-0"><p className="text-[10px] font-medium text-muted-foreground">{label}</p><p className="mt-1 truncate text-sm font-semibold">{value}</p></div></div>{sub && <p className="mt-3 truncate text-[10px] text-muted-foreground">{sub}</p>}</div>
 }
 
 function SectionTitle({ title, subtitle }: { title: string; subtitle: string }) {
@@ -818,27 +891,79 @@ function CompactMetric({ label, value, small }: { label: string; value: string; 
 }
 
 function IconButton({ icon: Icon, title, onClick }: { icon: typeof UserRound; title: string; onClick: () => void }) {
-  return <button className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground" onClick={onClick} title={title}><Icon className="h-3.5 w-3.5" /></button>
+  return <button className="grid h-8 w-8 place-items-center rounded-lg text-slate-500 hover:bg-secondary hover:text-foreground" onClick={onClick} title={title}><Icon className="h-4 w-4" /></button>
 }
 
 function ErrorBanner({ account }: { account: AccountRecord }) {
-  return <div className="mb-4 flex gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700"><AlertTriangle className="h-4 w-4 shrink-0" /><div><p className="font-semibold">账户导入未完成</p><p className="mt-1">{account.error || '请点击右上角“重新获取”重试。'}</p></div></div>
+  return <div className="mb-5 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-4 text-xs text-amber-900"><div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-amber-100 text-amber-700"><AlertTriangle className="h-4 w-4" /></div><div className="min-w-0 flex-1"><p className="font-semibold">需要重新连接</p><p className="mt-1 text-amber-800">点击右上角“更新资料”重试。</p>{account.error && <details className="mt-2"><summary className="cursor-pointer text-[10px] font-medium text-amber-700">查看原因</summary><p className="mt-2 break-all rounded-lg bg-white/60 p-2 font-mono text-[10px] text-amber-800">{account.error}</p></details>}</div></div>
 }
 
 function ExpiredBanner() {
-  return <div className="mb-4 flex gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800"><Clock3 className="h-4 w-4 shrink-0" /><div><p className="font-semibold">本地 Access Token 已过期</p><p className="mt-1">历史信息仍可查看，充值或登录前请重新获取凭证。</p></div></div>
+  return <div className="mb-4 flex gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800"><Clock3 className="h-4 w-4 shrink-0" /><div><p className="font-semibold">访问凭证等待续签</p><p className="mt-1">账户本身并未到期；支付、充值等操作会先自动续签，失败时再点击“更新资料”。</p></div></div>
 }
 
-function ArchivedBanner() {
-  return <div className="mb-4 flex gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700"><Archive className="h-4 w-4 shrink-0 text-slate-500" /><div><p className="font-semibold">该账户已归档</p><p className="mt-1">本地凭证、缓存和支付链接仍会保留；恢复后即可重新登录、刷新或创建支付链接。</p></div></div>
+function ArchivedBanner({ archivedAt }: { archivedAt?: string }) {
+  return <div className="mb-4 flex gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700"><Archive className="h-4 w-4 shrink-0 text-slate-500" /><div><p className="font-semibold">该账户已归档{archivedAt ? ` · ${formatDate(archivedAt)}` : ''}</p><p className="mt-1">历史资料和支付链接仍会保留；恢复后即可继续登录、更新资料或创建支付链接。</p></div></div>
 }
 
-function MissingData({ message = '当前账户暂无完整信息，请点击右上角“重新获取”。' }: { message?: string }) {
-  return <div className="grid min-h-80 place-items-center rounded-2xl border border-dashed border-border bg-card"><div className="text-center"><Database className="mx-auto h-7 w-7 text-slate-300" /><p className="mt-3 text-xs text-muted-foreground">{message}</p></div></div>
+function PendingOverview({ account }: { account: AccountRecord }) {
+  return <div className="space-y-5">
+    <section className="grid grid-cols-2 gap-4 xl:grid-cols-4">
+      <Metric icon={BadgeCheck} label="当前套餐" value="待识别" tone="primary" />
+      <Metric icon={ShieldCheck} label="账户状态" value={statusFriendly(account.status)} tone="warning" />
+      <Metric icon={FileJson2} label="充值资料" value={account.rechargeToken ? '已准备' : '待生成'} />
+      <Metric icon={CreditCard} label="支付记录" value={account.paymentLinks?.length ? `${account.paymentLinks.length} 条` : '暂无记录'} />
+    </section>
+    <section className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+      <div className="rounded-2xl border border-border bg-card p-5 shadow-sm">
+        <SectionTitle title="已保存的账户资料" subtitle="基础资料仍保留在本机，不会因连接失败而丢失" />
+        <div className="mt-5 space-y-4">
+          <InfoRow icon={Mail} label="登录邮箱" value={account.email} copy />
+          <InfoRow icon={Folder} label="所属分组" value={account.group || '未分组'} />
+          <InfoRow icon={Clock3} label="导入时间" value={formatDate(account.importedAt)} />
+        </div>
+      </div>
+      <div className="rounded-2xl border border-border bg-card p-5 shadow-sm">
+        <SectionTitle title="下一步" subtitle="恢复连接后，系统会自动补齐下面的信息" />
+        <div className="mt-5 space-y-3">
+          <PendingStep number="01" title="更新资料" text="点击页面右上角“更新资料”重新连接账户" />
+          <PendingStep number="02" title="自动保存" text="获取到的账户资料与凭证会加密写入本机" />
+          <PendingStep number="03" title="继续使用" text="完成后即可登录账户、生成充值资料与支付链接" />
+        </div>
+      </div>
+    </section>
+  </div>
+}
+
+function PendingStep({ number, title, text }: { number: string; title: string; text: string }) {
+  return <div className="grid grid-cols-[32px_82px_1fr] items-center gap-3 rounded-lg bg-secondary/50 px-3 py-3"><span className="font-mono text-[9px] text-blue-600">{number}</span><span className="text-[11px] font-semibold text-slate-700">{title}</span><span className="text-[10px] leading-4 text-muted-foreground">{text}</span></div>
+}
+
+function MissingData({ message = '当前账户资料尚未准备好，请点击右上角“更新资料”。' }: { message?: string }) {
+  return <div className="grid min-h-56 place-items-center rounded-2xl border border-dashed border-border bg-card"><div className="max-w-sm px-6 text-center"><div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-secondary"><Database className="h-5 w-5 text-slate-400" /></div><p className="mt-3 text-xs font-medium text-slate-700">资料暂未准备好</p><p className="mt-1.5 text-[11px] leading-5 text-muted-foreground">{message}</p></div></div>
 }
 
 function formatNumber(value?: number) {
   return typeof value === 'number' ? value.toLocaleString('zh-CN') : '—'
+}
+
+function safeHostname(rawUrl: string) {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '')
+  } catch {
+    return '支付页面'
+  }
+}
+
+function statusFriendly(status: AccountRecord['status']) {
+  return {
+    idle: '等待完善',
+    importing: '正在连接',
+    ready: '可正常使用',
+    expired: '等待续签',
+    error: '需要处理',
+    archived: '已归档',
+  }[status]
 }
 
 async function copyText(value: string, message: string) {

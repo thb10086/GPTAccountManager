@@ -1,6 +1,6 @@
 {
   "name": "gpt-account-manager",
-  "version": "1.9.0",
+  "version": "3.4.14",
   "private": true,
   "description": "ChatGPT 账户管理工具 - 登录/查询/Token提取/指纹浏览器",
   "main": "dist-electron/main.js",
@@ -8,7 +8,29 @@
     "dev": "vite",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "build": "npm run typecheck && vite build",
-    "package": "npm run build && electron-builder",
+    "build:login-service": "node scripts/build-login-service.mjs",
+    "build:restricted-launcher": "node scripts/build-restricted-launcher.mjs",
+    "test:login-service-smoke": "node scripts/smoke-login-service.mjs",
+    "test:account-plan": "node --no-warnings scripts/test-account-plan.mjs",
+    "test:token-lifecycle": "node --no-warnings scripts/test-token-lifecycle.mjs",
+    "test:account-performance": "node --no-warnings scripts/test-account-performance.mjs",
+    "test:desktop-lifecycle": "node scripts/smoke-desktop-lifecycle.mjs",
+    "test:postgresql-smoke": "node scripts/smoke-postgresql.mjs",
+    "test:postgresql-benchmark": "node scripts/benchmark-postgresql.mjs",
+    "test:postgresql-migration": "node scripts/smoke-legacy-migration.mjs",
+    "test:upgrade-retention": "node scripts/smoke-upgrade-retention.mjs",
+    "test:recharge-queue": "node scripts/test-recharge-queue.mjs",
+    "test:recharge-errors": "node scripts/test-recharge-errors.mjs",
+    "test:refund-service": "node scripts/test-refund-service.mjs",
+    "test:refund-recharge": "node scripts/test-refund-recharge.mjs",
+    "test:thirdparty-login-config": "node --no-warnings scripts/test-third-party-login-config.mjs",
+    "test:token-import": "node --no-warnings scripts/test-token-import.mjs",
+    "test:credential-converter": "node --no-warnings scripts/test-credential-converter.mjs",
+    "test:oauth-completion": "node --no-warnings scripts/test-oauth-completion.mjs",
+    "test:codex-usage": "node --no-warnings scripts/test-codex-usage.mjs",
+    "test:proxy": "node --experimental-strip-types --no-warnings scripts/test-proxy.mjs",
+    "prepare:postgresql": "node scripts/prepare-postgresql.mjs",
+    "package": "npm run prepare:postgresql && npm run build:restricted-launcher && npm run build:login-service && npm run build && electron-builder",
     "preview": "vite preview",
     "electron:dev": "vite",
     "electron:build": "npm run package"
@@ -27,8 +49,10 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.460.0",
+    "postgres": "3.4.9",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "socks": "^2.8.9",
     "sonner": "^1.7.0",
     "tailwind-merge": "^2.5.5",
     "tailwindcss-animate": "^1.0.7",
@@ -55,20 +79,67 @@
     "appId": "com.gpt.account-manager",
     "productName": "GPT Account Manager",
     "electronDist": "node_modules/electron/dist",
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "login-service/dist/gpt-login-service",
+        "to": "login-service",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "vendor/postgresql/pgsql",
+        "to": "postgresql",
+        "filter": [
+          "bin/*.dll",
+          "bin/postgres.exe",
+          "bin/initdb.exe",
+          "bin/pg_ctl.exe",
+          "bin/pg_isready.exe",
+          "bin/psql.exe",
+          "lib/*.dll",
+          "share/postgres.bki",
+          "share/*.sql",
+          "share/*.txt",
+          "share/*.sample",
+          "share/locale/**/*",
+          "share/timezone/**/*",
+          "share/timezonesets/**/*",
+          "share/tsearch_data/**/*",
+          "share/extension/plpgsql*",
+          "share/extension/pg_trgm*",
+          "server_license.txt",
+          "commandlinetools_3rd_party_licenses.txt"
+        ]
+      },
+      {
+        "from": "build/restricted-launcher.exe",
+        "to": "tools/restricted-launcher.exe"
+      }
     ],
     "directories": {
       "output": "release"
     },
     "win": {
-      "target": ["nsis"]
+      "icon": "build/icon.ico",
+      "target": [
+        "nsis"
+      ]
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false
     }
   }
 }

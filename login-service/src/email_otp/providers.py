@@ -28,7 +28,7 @@ class EmailProvider(str, Enum):
 
 @dataclass(frozen=True)
 class ProviderConfig:
-    """单个提供商的 IMAP 接入配置。"""
+    """单个提供商的接入配置。"""
 
     provider: EmailProvider
     imap_host: str
@@ -36,12 +36,15 @@ class ProviderConfig:
     use_ssl: bool = True
     # 该提供商验证码/安全邮件的常见发件人域名（用于精准过滤，可选）
     sender_hints: tuple[str, ...] = field(default_factory=tuple)
+    # 为 True 时走该提供商的移动/HTTP API（绕开 IMAP 开关），如 mail.com
+    use_mobile_api: bool = False
 
 
-# mail.com 及其旗下大量马甲域名共用 imap.mail.com
+# mail.com 及其旗下大量马甲域名：默认走移动端 API（IMAP 常年关闭）
 _MAIL_COM_CONFIG = ProviderConfig(
     provider=EmailProvider.MAIL_COM,
     imap_host="imap.mail.com",
+    use_mobile_api=True,
 )
 
 # mail.com（1&1）体系常见免费域名，全部走 imap.mail.com
@@ -91,6 +94,7 @@ _YAHOO_DOMAINS: tuple[str, ...] = ("yahoo.com", "yahoo.co.uk", "ymail.com", "roc
 _GMX_CONFIG = ProviderConfig(
     provider=EmailProvider.GMX,
     imap_host="imap.gmx.com",
+    use_mobile_api=True,
 )
 _GMX_DOMAINS: tuple[str, ...] = ("gmx.com", "gmx.net", "gmx.de", "gmx.us")
 

@@ -2,8 +2,11 @@
 import base64
 import json
 
-from src.openai_auth.auth0_flow import Auth0LoginFlow
+import pytest
+
+from src.openai_auth.auth0_flow import Auth0LoginFlow, FlowError
 from src.openai_auth.auth_client import parse_jwt_payload
+from src.openai_auth.models import LoginStatus
 
 
 def _make_jwt(payload: dict) -> str:
@@ -14,28 +17,51 @@ def _make_jwt(payload: dict) -> str:
     return f"{b64({'alg': 'HS256', 'typ': 'JWT'})}.{b64(payload)}.signature"
 
 
-class TestExtractState:
-    def test_extract_state(self):
-        url = "https://auth.openai.com/u/login/identifier?state=abc123XYZ"
-        assert Auth0LoginFlow._extract_state(url) == "abc123XYZ"
+class TestPageType:
+    def test_extracts_page_type(self):
+        data = {"continue_url": "x", "page": {"type": "email_otp_verification"}}
+        assert Auth0LoginFlow._page_type(data) == "email_otp_verification"
 
-    def test_extract_state_with_other_params(self):
-        url = "https://auth.openai.com/authorize?client_id=x&state=s-9_8&scope=openid"
-        assert Auth0LoginFlow._extract_state(url) == "s-9_8"
-
-    def test_no_state_returns_empty(self):
-        assert Auth0LoginFlow._extract_state("https://auth.openai.com/u/login") == ""
+    def test_missing_page_returns_none(self):
+        assert Auth0LoginFlow._page_type({"continue_url": "x"}) is None
+        assert Auth0LoginFlow._page_type({}) is None
 
 
-class TestCaptchaDetection:
-    def test_detects_arkose(self):
-        assert Auth0LoginFlow._looks_like_captcha("Please complete the arkose challenge") is True
+class TestRaiseOnError:
+    @staticmethod
+    def _flow() -> Auth0LoginFlow:
+        return Auth0LoginFlow(client=None, email="e@x.com", password="pw")
 
-    def test_detects_funcaptcha(self):
-        assert Auth0LoginFlow._looks_like_captcha("FUNCAPTCHA required") is True
+    def test_no_error_passes(self):
+        # 无 error 字段不应抛异常
+        self._flow()._raise_on_error({"continue_url": "x"}, LoginStatus.ERROR, "msg")
 
-    def test_normal_body(self):
-        assert Auth0LoginFlow._looks_like_captcha("Welcome back, please sign in") is False
+    def test_invalid_password(self):
+        with pytest.raises(FlowError) as exc:
+            self._flow()._raise_on_error(
+                {"error": {"code": "invalid_username_or_password", "message": "Login failed"}},
+                LoginStatus.OTP_FAILED,
+                "默认",
+            )
+        assert exc.value.status == LoginStatus.INVALID_CREDENTIALS
+
+    def test_rate_limited(self):
+        with pytest.raises(FlowError) as exc:
+            self._flow()._raise_on_error(
+                {"error": {"code": "rate_limit_exceeded", "message": "Too many requests"}},
+                LoginStatus.ERROR,
+                "默认",
+            )
+        assert exc.value.status == LoginStatus.RATE_LIMITED
+
+    def test_default_status(self):
+        with pytest.raises(FlowError) as exc:
+            self._flow()._raise_on_error(
+                {"error": {"code": "something_else", "message": "boom"}},
+                LoginStatus.OTP_FAILED,
+                "默认",
+            )
+        assert exc.value.status == LoginStatus.OTP_FAILED
 
 
 class TestParseJwtPayload:

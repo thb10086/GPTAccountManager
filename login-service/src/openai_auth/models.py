@@ -17,6 +17,7 @@ class LoginStatus(str, Enum):
     RATE_LIMITED = "rate_limited"
     CAPTCHA_REQUIRED = "captcha_required"  # 触发 Arkose/FunCaptcha
     CLOUDFLARE_BLOCKED = "cloudflare_blocked"  # auth 域名被 CF 挑战拦截
+    CANCELED = "canceled"
     ERROR = "error"
 
 
@@ -28,12 +29,18 @@ class LoginRequest(BaseModel):
     password: str
     # 邮箱/IMAP 密码（用于取 OTP）；留空则复用 password
     email_password: Optional[str] = None
+    # 邮箱 2FA/TOTP 密钥（GMX 等需要两步验证的邮箱）
+    totp_secret: Optional[str] = None
     # 邮箱 IMAP 覆盖（自定义域名场景）
     imap_host: Optional[str] = None
     imap_port: Optional[int] = None
     imap_use_ssl: Optional[bool] = None
-    # 出网代理（形如 http://host:port），留空直连
+    # 出网代理（http/https/socks4/socks5，可带 user:password@），留空直连
     proxy: Optional[str] = None
+    # Desktop import task identifier, used for end-to-end cancellation.
+    task_id: Optional[str] = None
+    # Web 登录完成后继续走 Codex OAuth + PKCE，取得可轮换的 OAuth 凭证。
+    include_oauth: bool = False
 
 
 class LoginCredentials(BaseModel):
@@ -47,6 +54,24 @@ class LoginCredentials(BaseModel):
     account_id: str = ""
     user_id: str = ""
     plan_type: str = "free"
+    # Codex OAuth 凭证与 Web Session 是两套登录态，不能混用。
+    oauth_access_token: str = ""
+    oauth_refresh_token: str = ""
+    oauth_id_token: str = ""
+    oauth_expires_at: str = ""
+    oauth_error: str = ""
+
+
+class OAuthRefreshRequest(BaseModel):
+    refresh_token: str
+    proxy: Optional[str] = None
+
+
+class OAuthTokenSet(BaseModel):
+    access_token: str
+    refresh_token: str
+    id_token: str = ""
+    expires_at: str = ""
 
 
 class LoginResult(BaseModel):
@@ -67,6 +92,9 @@ class BatchLoginRequest(BaseModel):
 
     accounts: list[LoginRequest]
     concurrency: Optional[int] = None
+    mailbox_concurrency: Optional[int] = Field(default=None, ge=1)
+    openai_concurrency: Optional[int] = Field(default=None, ge=1, le=3)
+    task_id: Optional[str] = None
 
 
 class BatchLoginResponse(BaseModel):
@@ -77,3 +105,114 @@ class BatchLoginResponse(BaseModel):
     failed: int
     elapsed_ms: int
     results: list[LoginResult] = Field(default_factory=list)
+
+
+class LoginJobStatus(str, Enum):
+    """Lifecycle status of a background login job."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    CANCELING = "canceling"
+    COMPLETED = "completed"
+    CANCELED = "canceled"
+
+
+class LoginJobItemStatus(str, Enum):
+    """Execution status of one account within a job."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELED = "canceled"
+
+
+class LoginJobCreateRequest(BaseModel):
+    """Create an incrementally pollable batch login job."""
+
+    accounts: list[LoginRequest] = Field(min_length=1, max_length=10_000)
+    # Legacy compatibility alias for mailbox_concurrency.
+    concurrency: Optional[int] = Field(default=None, ge=1)
+    mailbox_concurrency: Optional[int] = Field(default=None, ge=1)
+    openai_concurrency: Optional[int] = Field(default=None, ge=1, le=3)
+    task_id: Optional[str] = None
+
+
+class LoginJobCreated(BaseModel):
+    job_id: str
+    task_id: str
+    status: LoginJobStatus
+    total: int
+    concurrency: int
+    mailbox_concurrency: int
+    openai_concurrency: int
+    created_at: str
+
+
+class LoginJobItem(BaseModel):
+    index: int
+    email: str
+    status: LoginJobItemStatus
+    stage: str
+    stage_detail: str = ""
+    elapsed_ms: int = 0
+    stage_elapsed_ms: int = 0
+    stage_timings_ms: dict[str, int] = Field(default_factory=dict)
+    queued_at: str
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    result: Optional[LoginResult] = None
+
+
+class LoginJobEvent(BaseModel):
+    """Incremental event fetched using the after_event_id cursor."""
+
+    id: int
+    type: str
+    timestamp: str
+    index: Optional[int] = None
+    email: Optional[str] = None
+    status: Optional[LoginJobItemStatus] = None
+    stage: Optional[str] = None
+    detail: str = ""
+    elapsed_ms: int = 0
+    result: Optional[LoginResult] = None
+
+
+class LoginJobSnapshot(BaseModel):
+    job_id: str
+    task_id: str
+    status: LoginJobStatus
+    total: int
+    queued: int
+    running: int
+    succeeded: int
+    failed: int
+    canceled: int
+    # British spelling is kept too because earlier renderer prototypes used it.
+    cancelled: int
+    completed: int
+    complete: bool
+    progress: float
+    concurrency: int
+    mailbox_concurrency: int
+    openai_concurrency: int
+    elapsed_ms: int
+    created_at: str
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    last_event_id: int = 0
+    next_event_id: int = 0
+    items: list[LoginJobItem] = Field(default_factory=list)
+    events: list[LoginJobEvent] = Field(default_factory=list)
+
+
+class LoginJobCancelResponse(BaseModel):
+    job_id: str
+    status: LoginJobStatus
+    canceled: bool
+
+
+class LoginJobReleaseResponse(BaseModel):
+    job_id: str
+    released: bool

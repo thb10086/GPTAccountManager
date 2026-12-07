@@ -10,9 +10,8 @@ export interface CpaAuthJson {
   email: string
   plan_type: string
   id_token: string
-  id_token_synthetic?: boolean
   access_token: string
-  session_token: string
+  refresh_token: string
   last_refresh: string
   expired: string
 }
@@ -21,7 +20,18 @@ export interface Sub2apiAccount {
   name: string
   platform: 'openai'
   type: 'oauth'
-  credentials: { access_token: string; refresh_token: string; id_token: string }
+  credentials: {
+    access_token: string
+    refresh_token: string
+    id_token: string
+    client_id: string
+    email: string
+    chatgpt_account_id: string
+    chatgpt_user_id: string
+    plan_type: string
+    expires_at: number | null
+  }
+  extra: { email: string }
   concurrency: number
   priority: number
   expires_at: number | null
@@ -68,6 +78,12 @@ interface JwtClaims {
     chatgpt_plan_type?: string
   }
   'https://api.openai.com/profile'?: { email?: string; name?: string }
+}
+
+interface JwtHeader {
+  alg?: string
+  kid?: string
+  typ?: string
 }
 
 export interface NormalizedCredential {
@@ -119,18 +135,40 @@ export interface CredentialExportFile {
 }
 
 export function parseJwtPayload(token: string): JwtClaims {
+  return parseJwtPart(token, 1)
+}
+
+function parseJwtHeader(token: string): JwtHeader {
+  return parseJwtPart(token, 0)
+}
+
+function parseJwtPart<T extends Record<string, unknown>>(token: string, index: number): T {
   try {
     const parts = token.trim().split('.')
-    if (parts.length !== 3 || !parts[1]) return {}
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    if (parts.length !== 3 || !parts[index]) return {} as T
+    const base64 = parts[index].replace(/-/g, '+').replace(/_/g, '/')
     const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
     const binary = atob(padded)
     const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0))
     const parsed = JSON.parse(new TextDecoder().decode(bytes))
-    return parsed && typeof parsed === 'object' ? parsed : {}
+    return parsed && typeof parsed === 'object' ? parsed as T : {} as T
   } catch {
-    return {}
+    return {} as T
   }
+}
+
+function isSignedOpenAiIdToken(token: string) {
+  const parts = token.trim().split('.')
+  if (parts.length !== 3 || !parts[2]) return false
+  const header = parseJwtHeader(token)
+  const claims = parseJwtPayload(token)
+  return Boolean(
+    header.alg && /^(?:RS|PS|ES)\d+$/i.test(header.alg) &&
+    header.kid &&
+    claims.sub &&
+    claims.exp &&
+    claims.iss && /^https:\/\/auth\.openai\.com\/?$/i.test(claims.iss)
+  )
 }
 
 export function isLikelyOpenAiAccessToken(token: string) {
@@ -147,29 +185,6 @@ export function isLikelyOpenAiAccessToken(token: string) {
   )
 }
 
-function base64UrlEncode(data: string) {
-  return btoa(unescape(encodeURIComponent(data))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
-function buildSyntheticIdToken(params: { email: string; accountId: string; userId: string; planType: string; exp: number }) {
-  const now = Math.floor(Date.now() / 1000)
-  const header = { alg: 'none', typ: 'JWT' }
-  const payload = {
-    sub: params.userId,
-    email: params.email,
-    'https://api.openai.com/auth': {
-      chatgpt_account_id: params.accountId,
-      chatgpt_user_id: params.userId,
-      chatgpt_plan_type: params.planType,
-    },
-    'https://api.openai.com/profile': { email: params.email },
-    exp: params.exp || now + 3600,
-    iat: now,
-    cpa_synthetic: true,
-  }
-  return `${base64UrlEncode(JSON.stringify(header))}.${base64UrlEncode(JSON.stringify(payload))}.`
-}
-
 function normalizeFromParts(input: ChatGptSessionInput, source: CredentialSource): NormalizedCredential | null {
   const accessToken = String(input.accessToken || '').trim()
   const claims = parseJwtPayload(accessToken)
@@ -182,6 +197,7 @@ function normalizeFromParts(input: ChatGptSessionInput, source: CredentialSource
   const planType = (input.account?.planType || auth?.chatgpt_plan_type || 'free').toLowerCase()
   const expiresAt = claims.exp || (input.expires ? Math.floor(Date.parse(input.expires) / 1000) : 0) || 0
   const suppliedIdToken = String(input.idToken || '').trim()
+  const idToken = isSignedOpenAiIdToken(suppliedIdToken) ? suppliedIdToken : ''
   return {
     accessToken,
     sessionToken: String(input.sessionToken || '').trim(),
@@ -190,8 +206,9 @@ function normalizeFromParts(input: ChatGptSessionInput, source: CredentialSource
     userId,
     planType,
     expiresAt,
-    idToken: suppliedIdToken || buildSyntheticIdToken({ email, accountId, userId, planType, exp: expiresAt }),
-    idTokenSynthetic: !suppliedIdToken,
+    // 缺失就保持为空。伪造 alg=none 的 JWT 会让预览看似完整，但不能通过上游签名校验。
+    idToken,
+    idTokenSynthetic: !idToken,
     refreshToken: String(input.refreshToken || '').trim(),
     source,
   }
@@ -202,15 +219,24 @@ export function normalizeFromSession(input: ChatGptSessionInput) {
 }
 
 export function normalizeFromAccountRecord(record: {
-  credentials?: { accessToken?: string; refreshCookie?: string }
+  credentials?: {
+    accessToken?: string
+    refreshCookie?: string
+    oauthAccessToken?: string
+    oauthRefreshToken?: string
+    oauthIdToken?: string
+    oauthExpiresAt?: string
+  }
   accountInfo?: { email?: string; accountId?: string; userId?: string; planType?: string; expiresAt?: string }
   rechargeToken?: { accessToken?: string; sessionToken?: string; user?: { email?: string; id?: string }; account?: { id?: string; planType?: string }; expires?: string }
   email?: string
 }): NormalizedCredential | null {
-  const accessToken = record.credentials?.accessToken || record.rechargeToken?.accessToken || ''
+  const accessToken = record.credentials?.oauthAccessToken || record.credentials?.accessToken || record.rechargeToken?.accessToken || ''
   return normalizeFromParts({
     accessToken,
     sessionToken: record.credentials?.refreshCookie || record.rechargeToken?.sessionToken,
+    refreshToken: record.credentials?.oauthRefreshToken,
+    idToken: record.credentials?.oauthIdToken,
     user: {
       email: record.accountInfo?.email || record.rechargeToken?.user?.email || record.email,
       id: record.accountInfo?.userId || record.rechargeToken?.user?.id,
@@ -219,7 +245,7 @@ export function normalizeFromAccountRecord(record: {
       id: record.accountInfo?.accountId || record.rechargeToken?.account?.id,
       planType: record.accountInfo?.planType || record.rechargeToken?.account?.planType,
     },
-    expires: record.accountInfo?.expiresAt || record.rechargeToken?.expires,
+    expires: record.credentials?.oauthExpiresAt || record.accountInfo?.expiresAt || record.rechargeToken?.expires,
   }, 'account')
 }
 
@@ -235,9 +261,8 @@ export function toCpaJson(credential: NormalizedCredential): CpaAuthJson {
     email: credential.email,
     plan_type: credential.planType,
     id_token: credential.idToken,
-    id_token_synthetic: credential.idTokenSynthetic || undefined,
     access_token: credential.accessToken,
-    session_token: credential.sessionToken,
+    refresh_token: credential.refreshToken,
     last_refresh: new Date().toISOString(),
     expired: credential.expiresAt ? new Date(credential.expiresAt * 1000).toISOString() : '',
   }
@@ -252,7 +277,14 @@ export function toSub2apiAccount(credential: NormalizedCredential): Sub2apiAccou
       access_token: credential.accessToken,
       refresh_token: credential.refreshToken,
       id_token: credential.idToken,
+      client_id: 'app_EMoamEEZ73f0CkXaXp7hrann',
+      email: credential.email,
+      chatgpt_account_id: credential.accountId,
+      chatgpt_user_id: credential.userId,
+      plan_type: credential.planType,
+      expires_at: credential.expiresAt || null,
     },
+    extra: { email: credential.email },
     concurrency: 0,
     priority: 0,
     expires_at: credential.expiresAt || null,
@@ -287,13 +319,23 @@ export function toCodexAuthJson(credential: NormalizedCredential): CodexAuthJson
 function getReadiness(credential: NormalizedCredential): Record<ExportFormat, FormatReadiness> {
   const expired = Boolean(credential.expiresAt && credential.expiresAt * 1000 <= Date.now())
   const common = expired ? ['Access Token 已过期，请先重新获取'] : []
+  const oauthMessages = (formatName: 'CPA' | 'sub2api') => [
+    ...common,
+    ...(!credential.refreshToken ? [`缺少 OAuth Refresh Token：Access Token 到期后 ${formatName} 无法自动续期；请点击“补全 OAuth”完成 Codex 授权`] : []),
+    ...(credential.idTokenSynthetic ? ['缺少 OpenAI 签名的 ID Token：系统不会再生成无效占位 Token'] : []),
+  ]
+  const cpaMessages = oauthMessages('CPA')
   const cpa: FormatReadiness = {
-    status: expired ? 'blocked' : credential.sessionToken && !credential.idTokenSynthetic ? 'ready' : 'partial',
-    messages: [...common, ...(!credential.sessionToken ? ['缺少 Session Token，无法恢复网页登录态'] : []), ...(credential.idTokenSynthetic ? ['ID Token 为本地合成值'] : [])],
+    status: expired || !credential.refreshToken || credential.idTokenSynthetic ? 'blocked' : 'ready',
+    messages: cpaMessages,
   }
-  const oauthMessages = [...common, ...(!credential.refreshToken ? ['缺少 OAuth Refresh Token，Access Token 过期后无法自动刷新'] : []), ...(credential.idTokenSynthetic ? ['缺少真实签名 ID Token'] : [])]
-  const sub2api: FormatReadiness = { status: expired ? 'blocked' : oauthMessages.length ? 'partial' : 'ready', messages: oauthMessages }
-  const codexMessages = [...oauthMessages, ...(!credential.accountId ? ['缺少 Account ID'] : [])]
+  // sub2api 的 OpenAI OAuth 账号必须可轮换；缺少 RT 的账号在 AT 到期后会被停用，不能标成可导出。
+  const sub2apiMessages = oauthMessages('sub2api')
+  const sub2api: FormatReadiness = {
+    status: expired || !credential.refreshToken || credential.idTokenSynthetic ? 'blocked' : 'ready',
+    messages: sub2apiMessages,
+  }
+  const codexMessages = [...oauthMessages('sub2api'), ...(!credential.accountId ? ['缺少 Account ID'] : [])]
   const codex: FormatReadiness = {
     status: expired || !credential.accountId ? 'blocked' : codexMessages.length ? 'partial' : 'ready',
     messages: codexMessages,
@@ -360,8 +402,8 @@ function convertParsedObject(value: unknown): ConversionResult[] {
   if (parsed.type === 'codex' && typeof parsed.access_token === 'string') {
     const normalized = normalizeFromParts({
       accessToken: parsed.access_token,
-      sessionToken: parsed.session_token,
-      idToken: parsed.id_token_synthetic ? '' : parsed.id_token,
+      refreshToken: parsed.refresh_token,
+      idToken: parsed.id_token,
       user: { email: parsed.email },
       account: { id: parsed.account_id, planType: parsed.plan_type },
       expires: parsed.expired,

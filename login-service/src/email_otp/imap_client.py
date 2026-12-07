@@ -8,12 +8,14 @@ from __future__ import annotations
 import email as email_lib
 import imaplib
 import re
+import ssl
 import time
 from dataclasses import dataclass
 from email.header import decode_header
 from typing import Optional
 
 from .providers import ProviderConfig
+from ..proxy import ProxyError, normalize_proxy_url, open_proxy_tunnel
 
 _INBOX = "INBOX"
 _DEFAULT_RECENT_LIMIT = 10
@@ -22,16 +24,51 @@ _BODY_PREVIEW_LIMIT = 4000
 
 @dataclass
 class FetchedEmail:
-    """从 IMAP 拉取到的单封邮件（已解码）。"""
+    """从邮箱拉取到的单封邮件（已解码）。
+
+    uid：邮件的稳定唯一标识（IMAP 用 Message-ID，mail.com 用 mailIdentifier），
+    用于"新邮件检测"——同一封邮件 uid 不变，新邮件到达则 uid 改变。
+    """
 
     sender: str = ""
     subject: str = ""
     date: str = ""
     body: str = ""
+    uid: str = ""
 
 
 class ImapError(Exception):
     """IMAP 相关错误（认证失败、连接失败等）。"""
+
+
+class _TunneledIMAP4(imaplib.IMAP4):
+    def __init__(self, host: str, port: int, timeout: float, tunnel: object) -> None:
+        self._tunnel_socket = tunnel
+        super().__init__(host, port, timeout=timeout)
+
+    def _create_socket(self, timeout: float):
+        if self._tunnel_socket is None:
+            raise ImapError("IMAP 代理隧道已被使用")
+        tunnel = self._tunnel_socket
+        self._tunnel_socket = None
+        return tunnel
+
+
+class _TunneledIMAP4SSL(imaplib.IMAP4_SSL):
+    def __init__(self, host: str, port: int, timeout: float, tunnel: object) -> None:
+        self._tunnel_socket = tunnel
+        super().__init__(host, port, ssl_context=ssl.create_default_context(), timeout=timeout)
+
+    def _create_socket(self, timeout: float):
+        if self._tunnel_socket is None:
+            raise ImapError("IMAP 代理隧道已被使用")
+        tunnel = self._tunnel_socket
+        self._tunnel_socket = None
+        try:
+            return self.ssl_context.wrap_socket(tunnel, server_hostname=self.host)
+        except Exception:
+            tunnel.close()
+            raise
 
 
 class ImapEmailClient:
@@ -48,19 +85,46 @@ class ImapEmailClient:
         password: str,
         config: ProviderConfig,
         timeout: int = 30,
+        proxy: Optional[str] = None,
     ) -> None:
         self.email_addr = email_addr
         self.password = password
         self.config = config
         self.timeout = timeout
+        self.proxy = normalize_proxy_url(proxy) or None
+        if proxy and not self.proxy:
+            raise ProxyError("代理地址格式不正确")
         self._conn: Optional[imaplib.IMAP4] = None
 
     # ── 连接管理 ─────────────────────────────────────────────
     def connect(self) -> None:
         try:
-            if self.config.use_ssl:
-                conn: imaplib.IMAP4 = imaplib.IMAP4_SSL(
-                    self.config.imap_host, self.config.imap_port, timeout=self.timeout
+            if self.proxy:
+                tunnel = open_proxy_tunnel(
+                    self.proxy,
+                    self.config.imap_host,
+                    self.config.imap_port,
+                    timeout=self.timeout,
+                )
+                if self.config.use_ssl:
+                    conn: imaplib.IMAP4 = _TunneledIMAP4SSL(
+                        self.config.imap_host,
+                        self.config.imap_port,
+                        self.timeout,
+                        tunnel,
+                    )
+                else:
+                    conn = _TunneledIMAP4(
+                        self.config.imap_host,
+                        self.config.imap_port,
+                        self.timeout,
+                        tunnel,
+                    )
+            elif self.config.use_ssl:
+                conn = imaplib.IMAP4_SSL(
+                    self.config.imap_host,
+                    self.config.imap_port,
+                    timeout=self.timeout,
                 )
             else:
                 conn = imaplib.IMAP4(
@@ -136,6 +200,21 @@ class ImapEmailClient:
                 return mail
         return None
 
+    def latest_uid(
+        self,
+        from_sender: Optional[str] = None,
+        subject_contains: Optional[str] = None,
+        deep: bool = True,
+    ) -> Optional[str]:
+        """最新一封匹配邮件的稳定标识（Message-ID），作为新邮件检测基线。
+
+        IMAP 为次要路径：复用 fetch_latest（会读取正文），实现从简；
+        mail.com 主路径为仅取头的高效实现。
+        deep 参数仅为与 mail.com 客户端保持接口一致（IMAP 无实时/索引之分），此处忽略。
+        """
+        mail = self.fetch_latest(from_sender, subject_contains)
+        return mail.uid if mail else None
+
     def _fetch_one(self, mail_id: bytes) -> Optional[FetchedEmail]:
         conn = self._require_conn()
         status, msg_data = conn.fetch(mail_id, "(RFC822)")
@@ -150,6 +229,7 @@ class ImapEmailClient:
             subject=self._decode_header(msg.get("Subject")),
             date=str(msg.get("Date") or ""),
             body=self._get_body(msg)[:_BODY_PREVIEW_LIMIT],
+            uid=str(msg.get("Message-ID") or "").strip(),
         )
 
     @staticmethod

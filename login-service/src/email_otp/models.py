@@ -15,6 +15,11 @@ class OtpAccount(BaseModel):
     imap_host: Optional[str] = None
     imap_port: Optional[int] = None
     use_ssl: Optional[bool] = None
+    # 可选：邮箱 2FA/TOTP 密钥（GMX 等需要两步验证的邮箱登录）。
+    totp_secret: Optional[str] = None
+    # 可选：本次请求使用的 HTTP/SOCKS 代理（mail.com 移动 API 与 IMAP）。
+    # 留空则回退 settings.proxy。
+    proxy: Optional[str] = None
 
 
 class EmailPreview(BaseModel):
@@ -57,8 +62,8 @@ class WaitCodeRequest(BaseModel):
     subject_contains: Optional[str] = None
     # 总超时（秒），留空使用服务默认
     timeout: Optional[int] = None
-    # 轮询间隔（秒），留空使用服务默认
-    interval: Optional[int] = None
+    # 轮询间隔（秒，支持小数），留空使用服务默认
+    interval: Optional[float] = None
     # 仅接受调用之后新到达的邮件（基于起始邮件数量基线）
     since_now: bool = True
 

@@ -8,19 +8,20 @@
 2. 系统调用登录服务获取 `accessToken`、`refreshCookie` 与平台 API Key。
 3. 导入过程中并行获取 ChatGPT 基础信息和套餐信息，并解析 JWT 作为降级数据源。
 4. 系统立即生成充值工具可直接使用的 Session JSON。
-5. 完整账户快照通过 Electron `safeStorage` 加密并保存到本机用户数据目录。
+5. 账户、凭证与任务数据拆表保存到随客户端启动的本机 PostgreSQL，升级安装包后继续沿用原数据目录。
 6. 后续查看账户、复制充值 Token 均读取本地缓存，不再调用信息接口。
 7. 用户可以显式点击“重新获取”刷新缓存，或打开账户隔离且已经写入登录 Cookie 的 ChatGPT 窗口。
 
 ## 已实现功能
 
 - 批量导入、导入时创建/选择分组、格式校验、进度、失败原因和完整重复账户跳过
-- 大批量导入按账号数分片并受控并发，默认每批 25 个、2 批并发；可在“设置”中调整并发批次、每批数量和重试次数
-- 取消导入会通过 IPC AbortController 真正中断主进程中的登录与信息请求，未完成账户会明确标记为已取消
+- 应用内批量导入使用后台任务队列：默认 3 个 OpenAI 发码槽、8 个邮箱等待槽；单个账号完成后立即返回并写入 PostgreSQL，不等待整批最慢账号
+- 第三方批量导入继续按账号数分片并受控并发；两种链路都支持实时阶段、耗时、失败重试与立即取消
+- 取消导入会从渲染进程传到 Electron，再调用内嵌引擎任务取消接口；邮箱轮询和协议登录线程会协作停止，未完成账户明确标记为已取消
 - 仅对超时、限流、5xx 和网络中断等临时错误做批量重试；密码错误等明确失败不重复请求，整批异常也不会放大为数百个单账户请求
 - 导入结果按 500ms 合并加密落盘，减少大批量导入时的磁盘等待；结束时强制提交最终快照
 - 账户搜索、分组筛选以及可用/待处理状态筛选
-- 编辑账户别名、所属分组、运营备注和本地保存的密码
+- 编辑账户别名、所属分组、运营备注、主密码、邮箱密码与可选 GPT 密码
 - 套餐、邮箱验证、用户 ID、账户 ID、Token 有效期等缓存信息
 - Access Token、Session Cookie、API Key 的掩码查看和复制
 - 本地生成并复制充值 Session JSON
@@ -31,7 +32,7 @@
 - 复制操作统一使用系统剪贴板，不受账户刷新、删除确认框或页面焦点影响
 - 刷新、浏览器登录、支付链接生成和凭证显示状态按账户隔离，切换账户不会互相锁定或泄露显示状态
 - 删除账户采用应用内确认与乐观更新，立即恢复页面操作；导入检查点始终读取最新账户状态，避免删除记录被旧快照写回
-- 登录、账户信息与支付请求统一使用 Electron Chromium 网络栈，兼容安装环境的系统代理、DNS 和证书配置，并提供可操作的网络错误分类
+- 第三方登录、账户信息与支付请求使用 Electron Chromium 网络栈；内嵌纯协议引擎由桌面端自动管理并可单独设置出网代理
 - 支持全局导出全部账户、当前可用账户或归档账户，不受当前 Tab、搜索和分组筛选影响；UTF-8 TXT 每行固定为 `email----password----accessToken`
 - 支持单账户归档/恢复与一键归档全部活跃账户；归档仅改变本地状态，不删除凭证、缓存和支付链接
 - 归档列表支持单个永久删除、勾选/全选当前结果后批量永久删除，并同步清理本地凭证、缓存和独立浏览器会话
@@ -47,9 +48,13 @@
 
 ## 登录链路说明
 
-- 当前导入目标是 ChatGPT Web 会话，接口输出 `web.accessToken` 与 `web.refreshCookie`；`platform.apiKey` 是可能附带的凭证，不代表当前登录目标是 Platform。
-- 桌面客户端通过 HTTP 调用 Relogin 服务，但服务端内部是纯协议还是浏览器自动化并未对客户端公开。
-- 已有 OAuth Refresh Token 时可通过纯协议换取 Access Token；只有邮箱密码时通常还涉及 OTP、Sentinel 与风控，不应把两类流程视为等价。
+- 当前导入目标是 ChatGPT Web 会话，输出 `accessToken` 与 NextAuth Session Cookie；第三方链路可能额外返回 `platform.apiKey`。
+- “内嵌纯协议引擎”会随 Electron 自动启动/退出，采用随机回环端口和随机 Bearer 密钥，不需要用户另开 FastAPI 服务，也不暴露固定端口。
+- 首次登录走 OpenAI passwordless 协议并通过 mail.com 移动 API 读取 OTP；后续刷新优先用 Session Cookie 换取新 Access Token，不会重复触发 OTP。
+- 本地批量导入由内嵌引擎创建任务队列，使用游标增量返回阶段/结果事件，避免重复传输全量账号与 Token；任务结束后立即释放内存中的凭证事件。
+- OpenAI 发码和邮箱等待使用两层并发：等待邮件不会占用发码槽；没有落到邮箱验证页时快速失败，不再空等 90 秒。
+- mail.com OAuth Refresh Token 会在本机应用数据目录持久化，后续优先刷新复用，失效时自动回退完整 OAuth。
+- 第三方链路保留作为可选兼容方案；三字段输入会使用第二列邮箱密码完成 passwordless OTP 登录。
 
 ## 充值 Token 格式
 
@@ -71,6 +76,7 @@
 
 ```bash
 npm install
+npm run build:login-service
 npm run electron:dev
 ```
 
@@ -83,7 +89,17 @@ npm run package
 ```
 
 - `build`：类型检查并生成前端和 Electron 主进程产物
-- `package`：在 build 基础上生成 Windows 安装包
+- `build:login-service`：用 PyInstaller 生成随应用分发的内嵌协议引擎
+- `package`：先构建内嵌引擎和桌面端，再生成包含二者的 Windows 安装包
+
+网络代理支持格式、系统/本机自动发现和协议差异见 [docs/PROXY_CONFIGURATION.md](docs/PROXY_CONFIGURATION.md)。
+
+首次打包需准备 Python 环境：
+
+```powershell
+python -m venv login-service/.venv
+login-service/.venv/Scripts/python.exe -m pip install -r login-service/requirements-build.txt
+```
 
 ## 接口配置
 
@@ -95,7 +111,7 @@ $env:GPT_RELOGIN_API_KEY = "your-api-key"
 npm run electron:dev
 ```
 
-账户数据保存在 Electron 的 `app.getPath('userData')/accounts.secure`。支持系统安全存储时，文件内容由操作系统用户级密钥加密。
+账户数据保存在 Electron 的 `app.getPath('userData')/postgresql/data`。旧版本的 `accounts.secure` 会在首次启动时自动迁移并保留带时间戳的备份；PostgreSQL 仅监听本机地址并随客户端启动和停止。
 
 ## 菲律宾区支付链接
 
