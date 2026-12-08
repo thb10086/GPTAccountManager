@@ -272,7 +272,7 @@ def test_concurrency_and_cursor_boundaries() -> None:
         with pytest.raises(ValidationError):
             LoginJobCreateRequest(
                 accounts=[LoginRequest(email="bad@mail.com", password="pw")],
-                openai_concurrency=4,
+                openai_concurrency=13,
             )
     finally:
         manager.close()

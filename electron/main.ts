@@ -21,6 +21,7 @@ import { parseRechargeApiError, rechargeErrorPayload, RechargeApiError } from '.
 import { buildCodexResetConsumePayload, normalizeCodexResetConsumeResponse, normalizeCodexResetCredits } from '../src/lib/codex-usage'
 import {
   normalizeProxyAddress,
+  parseProxyPool,
   parseSystemProxyCandidates,
   proxyProtocolLabel,
   toChromiumProxyRules,
@@ -573,11 +574,14 @@ function registerIpcHandlers() {
           mailboxPassword: extra.mailboxPassword ? String(extra.mailboxPassword) : undefined,
           openaiPassword: extra.openaiPassword ? String(extra.openaiPassword) : undefined,
           totpSecret: extra.totpSecret ? String(extra.totpSecret) : undefined,
+          msClientId: extra.msClientId ? String(extra.msClientId) : undefined,
+          msRefreshToken: extra.msRefreshToken ? String(extra.msRefreshToken) : undefined,
           includeOAuth: extra.includeOAuth === true,
         },
         taskId
       )
-      const accountInfo = await queryAccountInfo(credentials.accessToken, taskId, providerConfig.proxy)
+      const primaryProxy = parseProxyPool(providerConfig.proxy)[0] || ''
+      const accountInfo = await queryAccountInfo(credentials.accessToken, taskId, primaryProxy)
       return {
         success: true,
         data: {
@@ -602,10 +606,12 @@ function registerIpcHandlers() {
           mailboxPassword: account.mailboxPassword ? String(account.mailboxPassword) : undefined,
           openaiPassword: account.openaiPassword ? String(account.openaiPassword) : undefined,
           totpSecret: account.totpSecret ? String(account.totpSecret) : undefined,
+          msClientId: account.msClientId ? String(account.msClientId) : undefined,
+          msRefreshToken: account.msRefreshToken ? String(account.msRefreshToken) : undefined,
           includeOAuth: account.includeOAuth === true,
         }
       })
-      if (normalized.some((account) => !account.email || !account.password)) {
+      if (normalized.some((account) => !account.email || (!account.password && !(account.msClientId && account.msRefreshToken)))) {
         throw new Error('批量账户数据不完整')
       }
       const options = asRecord(rawOptions)
@@ -641,25 +647,31 @@ function registerIpcHandlers() {
       getImportTask(taskId)
       const provider = asRecord(options.provider) as LoginProviderConfig
       if (provider.method !== 'local') throw new Error('登录任务队列仅用于应用内登录')
-      const proxy = String(provider.proxy || '').trim()
+      const proxyPool = parseProxyPool(provider.proxy)
       const includeOAuth = options.includeOAuth === true
-      const normalized = accounts.map((value) => {
+      const normalized = accounts.map((value, index) => {
         const account = asRecord(value)
         const email = String(account.email || '').trim().toLowerCase()
         const password = String(account.password || '')
-        if (!email || !password) throw new Error('批量账户数据不完整')
+        const msClientId = account.msClientId ? String(account.msClientId).trim() : ''
+        const msRefreshToken = account.msRefreshToken ? String(account.msRefreshToken).trim() : ''
+        if (!email || (!password && !(msClientId && msRefreshToken))) throw new Error('批量账户数据不完整')
+        const assignedProxy = proxyPool.length ? proxyPool[index % proxyPool.length] : null
         return {
           email,
           password: String(account.openaiPassword || ''),
           email_password: String(account.mailboxPassword || password),
           totp_secret: account.totpSecret ? String(account.totpSecret) : null,
-          proxy: proxy || null,
+          ms_client_id: msClientId || null,
+          ms_refresh_token: msRefreshToken || null,
+          auto_register: true,
+          proxy: assignedProxy,
           task_id: taskId,
           include_oauth: includeOAuth || account.includeOAuth === true,
         }
       })
       const mailboxConcurrency = Math.min(24, Math.max(1, Math.round(Number(provider.concurrency) || 12)))
-      const openaiConcurrency = Math.min(3, Math.max(1, Math.round(Number(provider.openaiConcurrency) || 3)))
+      const openaiConcurrency = Math.min(12, Math.max(1, Math.round(Number(provider.openaiConcurrency) || 3)))
       const response = await loginServiceManager.fetch('/auth/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -841,7 +853,12 @@ function registerIpcHandlers() {
       try {
         if (!refreshCookie) throw new Error('当前账户没有可用的 Session Cookie')
         const profileSession = createBrowserProfile(profileId)
-        if (String(proxy || '').trim()) await configureProxySession(profileSession, String(proxy))
+        const resolvedProxy = parseProxyPool(proxy)[0] || ''
+        if (resolvedProxy) {
+          await configureProxySession(profileSession, resolvedProxy)
+        } else {
+          await profileSession.setProxy({ mode: 'system' })
+        }
         const win = await openChatGPTWindow(profileSession, profileId)
         await injectSession(win, profileSession, refreshCookie)
         return { success: true }
@@ -2076,6 +2093,8 @@ interface LoginAccountInput {
   mailboxPassword?: string
   openaiPassword?: string
   totpSecret?: string
+  msClientId?: string
+  msRefreshToken?: string
   includeOAuth?: boolean
 }
 
@@ -2092,6 +2111,10 @@ interface ReloginCredentials {
   oauthExpiresAt?: string
   oauthLastRefreshedAt?: string
   oauthError?: string
+  msRefreshToken?: string
+  registeredPassword?: string
+  newlyRegistered?: boolean
+  registrationStatus?: 'newly_registered' | 'existing' | 'unregistered' | 'unknown'
   apiKey: string
   billingInfo?: { chargedCredits?: number; creditsBalance?: number; unitPrice?: number }
 }
@@ -2138,20 +2161,30 @@ class ThirdPartyLoginProvider implements LoginProvider {
  * 若代理未设置 localhost 绕行就会连不上。Node fetch 不经代理栈，最稳。
  */
 class LocalLoginProvider implements LoginProvider {
+  private readonly proxyPool: string[]
+
   constructor(
     private readonly proxy: string,
     private readonly concurrency: number,
     private readonly openaiConcurrency: number = 3,
-  ) {}
+  ) {
+    this.proxyPool = parseProxyPool(proxy)
+  }
 
-  /** 映射为本地服务的 LoginRequest：email_password 读 OTP，password 为 OpenAI 密码（passwordless 可空）。 */
-  private toRequest(input: LoginAccountInput) {
+  /** 映射为本地服务的 LoginRequest：email_password/ms_oauth 读 OTP，password 为 OpenAI 密码（passwordless 可空）。 */
+  private toRequest(input: LoginAccountInput, index = 0) {
+    const assignedProxy = this.proxyPool.length
+      ? this.proxyPool[index % this.proxyPool.length]
+      : (this.proxy || null)
     return {
       email: input.email,
       password: input.openaiPassword || '',
       email_password: input.mailboxPassword || input.password,
       totp_secret: input.totpSecret || null,
-      proxy: this.proxy || null,
+      ms_client_id: input.msClientId || null,
+      ms_refresh_token: input.msRefreshToken || null,
+      auto_register: true,
+      proxy: assignedProxy,
       task_id: undefined as string | undefined,
       include_oauth: input.includeOAuth === true,
     }
@@ -2194,7 +2227,7 @@ class LocalLoginProvider implements LoginProvider {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          accounts: inputs.map((item) => this.toRequest(item)),
+          accounts: inputs.map((item, index) => this.toRequest(item, index)),
           concurrency: this.concurrency,
           mailbox_concurrency: this.concurrency,
           openai_concurrency: this.openaiConcurrency,
@@ -2249,6 +2282,10 @@ function mapLocalCredentials(cred: any, fallbackEmail: string): ReloginCredentia
     oauthExpiresAt: String(cred?.oauth_expires_at || ''),
     oauthLastRefreshedAt: cred?.oauth_access_token ? new Date().toISOString() : undefined,
     oauthError: String(cred?.oauth_error || ''),
+    msRefreshToken: String(cred?.ms_refresh_token || '') || undefined,
+    registeredPassword: String(cred?.registered_password || '') || undefined,
+    newlyRegistered: cred?.newly_registered === true ? true : undefined,
+    registrationStatus: normalizeRegistrationStatus(cred?.registration_status, cred?.newly_registered === true),
     apiKey: '',
     billingInfo: {},
   }
@@ -2282,23 +2319,52 @@ function mapLocalLoginJobEvent(event: Record<string, unknown>) {
   }
 }
 
+function normalizeRegistrationStatus(
+  value: unknown,
+  newlyRegistered = false
+): 'newly_registered' | 'existing' | 'unregistered' | 'unknown' | undefined {
+  if (newlyRegistered || value === 'newly_registered') return 'newly_registered'
+  if (value === 'existing' || value === 'unregistered' || value === 'unknown') return value
+  return undefined
+}
+
 function resolveLocalLoginResultEvent(event: Record<string, unknown>) {
   const mapped = mapLocalLoginJobEvent(event)
   const loginResult = asRecord(event.result)
   const email = String(event.email || loginResult.email || '').trim().toLowerCase()
+  const resultRegStatus = normalizeRegistrationStatus(loginResult.registration_status)
+  const failedStage = String(loginResult.failed_stage || '') || undefined
+  const rotatedMsRefreshToken = String(loginResult.ms_refresh_token || '') || undefined
+  const registeredPassword = String(loginResult.registered_password || '') || undefined
   if (!loginResult.success) {
     return {
       ...mapped,
       email,
       status: String(event.status || 'failed'),
       error: String(loginResult.error || event.detail || '账户登录失败'),
+      registrationStatus: resultRegStatus,
+      failedStage,
+      msRefreshToken: rotatedMsRefreshToken,
+      registeredPassword,
     }
   }
   const rawCredentials = asRecord(loginResult.credentials)
   if (!rawCredentials.access_token) {
-    return { ...mapped, email, status: 'failed', error: '账户登录成功，但未返回 Access Token' }
+    return {
+      ...mapped,
+      email,
+      status: 'failed',
+      error: '账户登录成功，但未返回 Access Token',
+      registrationStatus: resultRegStatus,
+      failedStage,
+      msRefreshToken: rotatedMsRefreshToken,
+      registeredPassword,
+    }
   }
   const credentials = mapLocalCredentials(rawCredentials, email)
+  if (!credentials.msRefreshToken && rotatedMsRefreshToken) credentials.msRefreshToken = rotatedMsRefreshToken
+  if (!credentials.registeredPassword && registeredPassword) credentials.registeredPassword = registeredPassword
+  if (!credentials.registrationStatus && resultRegStatus) credentials.registrationStatus = resultRegStatus
   // Login credentials are the durable outcome. Return them immediately and
   // let the renderer's bounded enrichment queue fetch profile/plan data later;
   // a slow profile endpoint must never hold the login queue or trigger relogin.
@@ -2307,9 +2373,12 @@ function resolveLocalLoginResultEvent(event: Record<string, unknown>) {
     ...mapped,
     email,
     status: 'succeeded',
-    detail: '登录凭证已保存，正在后台补齐账户资料',
+    detail: credentials.newlyRegistered
+      ? '已自动注册 GPT 账号并保存凭证，正在后台补齐账户资料'
+      : '登录凭证已保存，正在后台补齐账户资料',
     snapshot: buildRechargeSnapshot(credentials, accountInfo),
     profilePending: true,
+    registrationStatus: credentials.registrationStatus,
   }
 }
 
@@ -2448,7 +2517,7 @@ function createLoginProvider(config?: LoginProviderConfig): LoginProvider {
     return new LocalLoginProvider(
       config.proxy || '',
       Math.min(24, Math.max(1, config.concurrency || 12)),
-      Math.min(3, Math.max(1, config.openaiConcurrency || 3)),
+      Math.min(12, Math.max(1, config.openaiConcurrency || 3)),
     )
   }
   return new ThirdPartyLoginProvider(normalizeProxyAddress(config?.proxy))

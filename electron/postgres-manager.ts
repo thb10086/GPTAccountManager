@@ -11,6 +11,7 @@ const DATABASE_NAME = 'gpt_account_manager'
 const DATABASE_USER = 'gptam'
 const FIRST_PORT = 55432
 const LAST_PORT = 55531
+const BIN_EXT = process.platform === 'win32' ? '.exe' : ''
 
 export interface PostgresStatus {
   state: 'stopped' | 'starting' | 'ready' | 'error'
@@ -139,19 +140,19 @@ class PostgresManager {
   }
 
   private get postgresExe() {
-    return path.join(this.runtimeDirectory, 'bin', 'postgres.exe')
+    return path.join(this.runtimeDirectory, 'bin', `postgres${BIN_EXT}`)
   }
 
   private get initDb() {
-    return path.join(this.runtimeDirectory, 'bin', 'initdb.exe')
+    return path.join(this.runtimeDirectory, 'bin', `initdb${BIN_EXT}`)
   }
 
   private get pgCtl() {
-    return path.join(this.runtimeDirectory, 'bin', 'pg_ctl.exe')
+    return path.join(this.runtimeDirectory, 'bin', `pg_ctl${BIN_EXT}`)
   }
 
   private get pgIsReady() {
-    return path.join(this.runtimeDirectory, 'bin', 'pg_isready.exe')
+    return path.join(this.runtimeDirectory, 'bin', `pg_isready${BIN_EXT}`)
   }
 
   private get restrictedLauncher() {
@@ -242,7 +243,7 @@ class PostgresManager {
   }
 
   private async assertRuntime() {
-    for (const binary of [this.postgresExe, this.initDb, this.pgCtl, this.pgIsReady]) {
+    for (const binary of [this.postgresExe, this.initDb, this.pgCtl]) {
       if (!await exists(binary)) throw new Error(`PostgreSQL 运行文件缺失：${binary}`)
     }
     if (await isElevatedProcess() && !await exists(this.restrictedLauncher)) {
@@ -269,6 +270,7 @@ class PostgresManager {
         '-c', 'effective_io_concurrency=0',
         '-c', 'synchronous_commit=on',
         '-c', 'log_min_messages=warning',
+        ...(process.platform !== 'win32' ? ['-c', 'unix_socket_directories='] : []),
       ]
       const command = this.useRestrictedLauncher ? this.restrictedLauncher : this.postgresExe
       const commandArguments = this.useRestrictedLauncher
@@ -296,12 +298,17 @@ class PostgresManager {
   }
 
   private async waitUntilReady(port: number) {
+    const hasPgIsReady = await exists(this.pgIsReady)
     const deadline = Date.now() + 60_000
     while (Date.now() < deadline) {
-      const result = await run(this.pgIsReady, [
-        '-h', '127.0.0.1', '-p', String(port), '-U', DATABASE_USER, '-d', 'postgres', '-q',
-      ], true)
-      if (result.code === 0) return
+      if (hasPgIsReady) {
+        const result = await run(this.pgIsReady, [
+          '-h', '127.0.0.1', '-p', String(port), '-U', DATABASE_USER, '-d', 'postgres', '-q',
+        ], true)
+        if (result.code === 0) return
+      } else if (await canQueryPostgres(port)) {
+        return
+      }
       if (this.child?.exitCode !== null || this.state === 'error') break
       await delay(200)
     }
@@ -405,6 +412,7 @@ async function directoryHasEntries(directory: string) {
 }
 
 async function isElevatedProcess() {
+  if (process.platform !== 'win32') return false
   const result = await run('whoami.exe', ['/groups'], true)
   return result.code === 0 && (result.output.includes('S-1-16-12288') || result.output.includes('S-1-16-16384'))
 }
@@ -465,6 +473,27 @@ function canConnect(port: number) {
     socket.once('connect', () => finish(true))
     socket.once('error', () => finish(false))
   })
+}
+
+async function canQueryPostgres(port: number) {
+  const probe = postgres({
+    host: '127.0.0.1',
+    port,
+    database: 'postgres',
+    username: DATABASE_USER,
+    max: 1,
+    connect_timeout: 2,
+    idle_timeout: 2,
+    onnotice: () => undefined,
+  })
+  try {
+    await probe`SELECT 1`
+    return true
+  } catch {
+    return false
+  } finally {
+    await probe.end({ timeout: 1 }).catch(() => undefined)
+  }
 }
 
 async function isProcessAlive(pid: number) {

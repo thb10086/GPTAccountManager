@@ -76,7 +76,23 @@ _OUTLOOK_DOMAINS: tuple[str, ...] = (
     "live.com",
     "msn.com",
     "hotmail.co.uk",
+    "hotmail.fr",
+    "hotmail.de",
+    "hotmail.es",
+    "hotmail.it",
+    "hotmail.jp",
     "outlook.co.uk",
+    "outlook.jp",
+    "outlook.de",
+    "outlook.fr",
+    "outlook.es",
+    "outlook.cn",
+    "outlook.sa",
+    "outlook.kr",
+    "live.cn",
+    "live.co.uk",
+    "live.fr",
+    "live.de",
 )
 
 _GMAIL_CONFIG = ProviderConfig(

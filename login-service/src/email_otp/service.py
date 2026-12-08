@@ -18,6 +18,8 @@ from ..config import Settings, get_settings
 from .code_extractor import extract_links, extract_verification_code
 from .imap_client import FetchedEmail, ImapEmailClient, ImapError
 from .mailcom_client import MailComApiClient
+from .mailcom_token_cache import MailComTokenCache
+from .microsoft_client import MicrosoftOAuthEmailClient
 from .models import (
     BatchOtpRequest,
     BatchOtpResponse,
@@ -41,6 +43,7 @@ class EmailOtpService:
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
+        self._ms_token_cache = MailComTokenCache()
 
     def _poll_delay(self, base_interval: float, poll: int) -> float:
         """Return an adaptive delay for the next OTP poll.
@@ -80,18 +83,32 @@ class EmailOtpService:
         return bool(should_cancel and should_cancel())
 
     def _make_client(self, account: OtpAccount, config: ProviderConfig):
-        """按提供商选择读信客户端：mail.com 走移动 API，其余走 IMAP。
+        """按提供商与凭据选择读信客户端：
+
+        1. 带微软 OAuth2 凭据（ms_client_id + ms_refresh_token）→ MicrosoftOAuthEmailClient；
+        2. mail.com / GMX → 移动 API；
+        3. 其余 → 标准 IMAP。
 
         代理优先级：本次请求的 account.proxy > 服务端 settings.proxy > 直连。
-        mail.com 移动 API 与普通 IMAP 都使用同一代理，避免登录和读信链路不一致。
         """
+        proxy = account.proxy or self.settings.proxy or None
+        if account.ms_client_id and account.ms_refresh_token:
+            return MicrosoftOAuthEmailClient(
+                account.email,
+                account.ms_client_id,
+                account.ms_refresh_token,
+                config,
+                timeout=self.settings.mailcom_timeout,
+                proxy=proxy,
+                token_cache=self._ms_token_cache,
+            )
         if config.use_mobile_api:
             return MailComApiClient(
                 account.email,
                 account.password,
                 config,
                 timeout=self.settings.mailcom_timeout,
-                proxy=account.proxy or self.settings.proxy or None,
+                proxy=proxy,
                 totp_secret=account.totp_secret or None,
             )
         return ImapEmailClient(
@@ -99,7 +116,7 @@ class EmailOtpService:
             account.password,
             config,
             self.settings.imap_timeout,
-            proxy=account.proxy or self.settings.proxy or None,
+            proxy=proxy,
         )
 
     # ── 单账户：取最新邮件并尝试取码 ─────────────────────────
@@ -118,8 +135,11 @@ class EmailOtpService:
             )
             with self._make_client(account, config) as client:
                 mail = client.fetch_latest(request.from_sender, request.subject_contains)
+                rotated_rt = getattr(client, "rotated_refresh_token", None)
+            provider_name = "outlook" if (account.ms_client_id and account.ms_refresh_token) else config.provider.value
             return self._build_result(
-                account.email, config.provider.value, mail, request.extract_code, start
+                account.email, provider_name, mail, request.extract_code, start,
+                ms_refresh_token=rotated_rt,
             )
         except ImapError as exc:
             return self._error_result(account.email, str(exc), start)
@@ -156,6 +176,7 @@ class EmailOtpService:
         timeout = request.timeout or self.settings.wait_timeout
         interval = request.interval or self.settings.poll_interval
         start = time.monotonic()
+        last_rotated_rt: Optional[str] = None
         try:
             config = resolve_provider(
                 account.email,
@@ -164,12 +185,13 @@ class EmailOtpService:
                 use_ssl=account.use_ssl,
             )
             with self._make_client(account, config) as client:
+                last_rotated_rt = getattr(client, "rotated_refresh_token", None) or last_rotated_rt
                 logger.info(
                     "[%s] 邮箱连接成功（provider=%s），开始等待 OTP（timeout=%ss interval=%ss）",
                     account.email, config.provider.value, timeout, interval,
                 )
                 if should_cancel and should_cancel():
-                    return self._error_result(account.email, "任务已取消", start)
+                    return self._error_result(account.email, "任务已取消", start, ms_refresh_token=last_rotated_rt)
                 # 基线：触发发码前"最新一封匹配邮件"的稳定标识（uid）。
                 # 用 uid 变化判定新邮件，避免依赖"邮件数量增加"——收件箱同类邮件
                 # 已很多时数量会被搜索条数截断而永不增长，导致永远检测不到新码。
@@ -180,6 +202,7 @@ class EmailOtpService:
                     if request.since_now
                     else None
                 )
+                last_rotated_rt = getattr(client, "rotated_refresh_token", None) or last_rotated_rt
                 logger.info(
                     "[%s] 已建立基线 uid=%s（from~%s subject~%s）",
                     account.email, baseline_uid, request.from_sender, request.subject_contains,
@@ -187,12 +210,12 @@ class EmailOtpService:
                 # 建立基线后再触发发码，确保只取本次登录的新验证码
                 if trigger is not None:
                     if should_cancel and should_cancel():
-                        return self._error_result(account.email, "任务已取消", start)
+                        return self._error_result(account.email, "任务已取消", start, ms_refresh_token=last_rotated_rt)
                     try:
                         trigger()
                     except Exception as exc:  # noqa: BLE001 - OpenAI 发码回调的原始原因需要透传
                         logger.warning("[%s] 触发 OTP 发送失败：%s", account.email, exc)
-                        return self._error_result(account.email, str(exc), start)
+                        return self._error_result(account.email, str(exc), start, ms_refresh_token=last_rotated_rt)
                     logger.info("[%s] 已触发发码，进入轮询取码", account.email)
                 deadline = start + timeout
                 # 轮询热路径用 deep=False（仅实时收件箱，轻量），每 _DEEP_EVERY 轮做一次
@@ -200,12 +223,13 @@ class EmailOtpService:
                 poll = 0
                 while time.monotonic() < deadline:
                     if should_cancel and should_cancel():
-                        return self._error_result(account.email, "任务已取消", start)
+                        return self._error_result(account.email, "任务已取消", start, ms_refresh_token=last_rotated_rt)
                     deep = poll % _DEEP_EVERY == 0
                     poll += 1
                     current_uid = client.latest_uid(
                         request.from_sender, request.subject_contains, deep=deep
                     )
+                    last_rotated_rt = getattr(client, "rotated_refresh_token", None) or last_rotated_rt
                     is_new = current_uid is not None and (
                         not request.since_now or current_uid != baseline_uid
                     )
@@ -213,6 +237,7 @@ class EmailOtpService:
                         mail = client.fetch_latest(
                             request.from_sender, request.subject_contains
                         )
+                        last_rotated_rt = getattr(client, "rotated_refresh_token", None) or last_rotated_rt
                         code = (
                             extract_verification_code(mail.body, mail.subject)
                             if mail
@@ -224,8 +249,18 @@ class EmailOtpService:
                                 "[%s] 命中新邮件并取到验证码（poll=%s subject=%r）",
                                 account.email, poll, subject,
                             )
+                            provider_name = (
+                                "outlook"
+                                if (account.ms_client_id and account.ms_refresh_token)
+                                else config.provider.value
+                            )
                             return self._success_result(
-                                account.email, config.provider.value, mail, code, start
+                                account.email,
+                                provider_name,
+                                mail,
+                                code,
+                                start,
+                                ms_refresh_token=last_rotated_rt,
                             )
                         # 检测到新邮件但没抽出验证码：明确记录，区别于“压根没收到邮件”
                         logger.warning(
@@ -233,26 +268,26 @@ class EmailOtpService:
                             account.email, poll, subject,
                         )
                     if should_cancel and should_cancel():
-                        return self._error_result(account.email, "任务已取消", start)
+                        return self._error_result(account.email, "任务已取消", start, ms_refresh_token=last_rotated_rt)
                     delay = self._poll_delay(interval, poll)
                     # Do not sleep past the timeout deadline, and make the
                     # cancellation path responsive even when backoff is high.
                     remaining = max(0.0, deadline - time.monotonic())
                     if self._sleep_with_cancel(min(delay, remaining), should_cancel):
-                        return self._error_result(account.email, "任务已取消", start)
+                        return self._error_result(account.email, "任务已取消", start, ms_refresh_token=last_rotated_rt)
             logger.warning(
                 "[%s] 等待 OTP 超时：%ss 内未取到验证码（共轮询 %s 次，基线 uid=%s）",
                 account.email, timeout, poll, baseline_uid,
             )
             return self._error_result(
-                account.email, f"等待 OTP 超时（{timeout}s）", start
+                account.email, f"等待 OTP 超时（{timeout}s）", start, ms_refresh_token=last_rotated_rt
             )
         except ImapError as exc:
             logger.warning("[%s] 邮箱读取/连接失败：%s", account.email, exc)
-            return self._error_result(account.email, str(exc), start)
+            return self._error_result(account.email, str(exc), start, ms_refresh_token=last_rotated_rt)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[%s] 等待 OTP 异常：%s", account.email, exc)
-            return self._error_result(account.email, f"等待 OTP 异常：{exc}", start)
+            return self._error_result(account.email, f"等待 OTP 异常：{exc}", start, ms_refresh_token=last_rotated_rt)
 
     # ── 批量：并发取码 ───────────────────────────────────────
     async def fetch_batch(self, request: BatchOtpRequest) -> BatchOtpResponse:
@@ -289,12 +324,15 @@ class EmailOtpService:
         mail: Optional[FetchedEmail],
         extract_code: bool,
         start: float,
+        *,
+        ms_refresh_token: Optional[str] = None,
     ) -> OtpResult:
         if mail is None:
             return OtpResult(
                 email=email,
                 success=False,
                 provider=provider,
+                ms_refresh_token=ms_refresh_token,
                 error="收件箱为空或无匹配邮件",
                 elapsed_ms=self._elapsed_ms(start),
             )
@@ -307,6 +345,7 @@ class EmailOtpService:
             provider=provider,
             email_preview=self._preview(mail),
             links=extract_links(mail.body),
+            ms_refresh_token=ms_refresh_token,
             error=None if success else "已取到邮件但未识别到验证码",
             elapsed_ms=self._elapsed_ms(start),
         )
@@ -318,6 +357,8 @@ class EmailOtpService:
         mail: Optional[FetchedEmail],
         code: str,
         start: float,
+        *,
+        ms_refresh_token: Optional[str] = None,
     ) -> OtpResult:
         return OtpResult(
             email=email,
@@ -326,13 +367,22 @@ class EmailOtpService:
             provider=provider,
             email_preview=self._preview(mail) if mail else None,
             links=extract_links(mail.body) if mail else [],
+            ms_refresh_token=ms_refresh_token,
             elapsed_ms=self._elapsed_ms(start),
         )
 
-    def _error_result(self, email: str, error: str, start: float) -> OtpResult:
+    def _error_result(
+        self,
+        email: str,
+        error: str,
+        start: float,
+        *,
+        ms_refresh_token: Optional[str] = None,
+    ) -> OtpResult:
         return OtpResult(
             email=email,
             success=False,
+            ms_refresh_token=ms_refresh_token,
             error=error,
             elapsed_ms=self._elapsed_ms(start),
         )

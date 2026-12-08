@@ -5,13 +5,13 @@ import { DEFAULT_LOCAL_PROXY, useSettingsStore } from '../stores/settings'
 import { cn } from '../lib/utils'
 import type { ImportSettings, LoginServiceStatus, SystemCapacityRecommendation } from '../types'
 import { ThirdPartyLoginSettings } from './ThirdPartyLoginSettings'
-import { normalizeProxyAddress, proxyProtocolLabel, validateProxyAddress } from '../lib/proxy'
+import { normalizeProxyPoolText, parseProxyPool, proxyProtocolLabel, validateProxyPool } from '../lib/proxy'
 
 const fields: Array<{ key: 'concurrency' | 'openaiConcurrency' | 'batchSize' | 'retryCount'; label: string; description: string; min: number; max: number; suffix: string }> = [
   { key: 'concurrency', label: '邮箱等待并发', description: '同时保持多少个账户等待邮箱验证码。完成一个会立即补入下一个，不再等待整批结束。', min: 1, max: 24, suffix: '个' },
-  { key: 'openaiConcurrency', label: 'OpenAI 登录并发', description: '同一时间最多让几个账户访问 OpenAI 登录接口。当前上限为 3，过高可能触发限流或验证。', min: 1, max: 3, suffix: '个' },
+  { key: 'openaiConcurrency', label: 'OpenAI 登录并发', description: '同一时间最多让几个账户访问 OpenAI 登录/注册接口。单静态代理建议保持 3；配置多行代理池或动态轮换隧道时可提高至 6–12。', min: 1, max: 12, suffix: '个' },
   { key: 'batchSize', label: '单轮账户上限', description: '账户较多时会自动分轮处理；每轮完成即保存，不需要手动拆分文件。', min: 5, max: 200, suffix: '个' },
-  { key: 'retryCount', label: '失败自动重试', description: '只重试网络波动与临时繁忙，明确的密码错误不会重复请求。', min: 0, max: 3, suffix: '次' },
+  { key: 'retryCount', label: '失败自动重试', description: '只重试网络波动与临时限流，令牌失效、手机号门禁等确定性错误会立即终止，不浪费时间。', min: 0, max: 3, suffix: '次' },
 ]
 
 const capacityProfileName: Record<SystemCapacityRecommendation['profile'], string> = {
@@ -59,8 +59,8 @@ export function SettingsPanel() {
     automaticProxyLookupStarted.current = true
     void window.electronAPI?.detectProxy?.(settings.proxy).then((result) => {
       if (!result?.success || !result.data || result.data.proxy === settings.proxy) return
-      const proxy = normalizeProxyAddress(result.data.proxy)
-      if (!proxy || validateProxyAddress(proxy)) return
+      const proxy = normalizeProxyPoolText(result.data.proxy)
+      if (!proxy || validateProxyPool(proxy)) return
       setProxyDraft(proxy)
       update({ proxy })
       toast.success('已自动切换到本机代理', {
@@ -77,8 +77,8 @@ export function SettingsPanel() {
   }
 
   const saveProxy = (value = proxyDraft) => {
-    const normalized = normalizeProxyAddress(value)
-    const error = validateProxyAddress(normalized)
+    const normalized = normalizeProxyPoolText(value)
+    const error = validateProxyPool(normalized)
     if (error) {
       toast.error('代理地址无法保存', { description: error })
       return false
@@ -90,13 +90,13 @@ export function SettingsPanel() {
 
   const autoDetectProxy = async (showFailure = true, showSuccess = true) => {
     setDetectingProxy(true)
-    const result = await window.electronAPI?.detectProxy?.(proxyDraft)
+    const result = await window.electronAPI?.detectProxy?.(parseProxyPool(proxyDraft)[0] || '')
     setDetectingProxy(false)
     if (!result?.success || !result.data) {
       if (showFailure) toast.error('没有找到可用的本机代理', { description: result?.error || '请启动代理客户端，或手动填写代理地址' })
       return ''
     }
-    const proxy = normalizeProxyAddress(result.data.proxy)
+    const proxy = normalizeProxyPoolText(result.data.proxy)
     if (!saveProxy(proxy)) return ''
     if (showSuccess) {
       toast.success('已自动识别可用代理', {
@@ -107,7 +107,7 @@ export function SettingsPanel() {
   }
 
   const testProxy = async () => {
-    let proxy = normalizeProxyAddress(proxyDraft)
+    let proxy = normalizeProxyPoolText(proxyDraft)
     if (!proxy) {
       proxy = await autoDetectProxy(false)
       if (!proxy) {
@@ -116,10 +116,11 @@ export function SettingsPanel() {
       }
     }
     if (!saveProxy(proxy)) return
+    const probeProxy = parseProxyPool(proxy)[0] || proxy
     setTestingProxy(true)
     const result = await window.electronAPI?.runDiagnostics?.({
       method: settings.loginMethod,
-      proxy,
+      proxy: probeProxy,
       concurrency: settings.concurrency,
     })
     setTestingProxy(false)
@@ -143,7 +144,7 @@ export function SettingsPanel() {
         </LoginChoice>
         <LoginChoice active={!isLocal} icon={<Server className="h-5 w-5" />} title="第三方服务" description="兼容现有服务配置，适合已有外部登录环境" onSelect={() => update({ loginMethod: 'thirdparty' })} />
       </div>
-      {isLocal && <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4"><div className="flex items-start justify-between gap-4"><div className="flex items-start gap-3"><span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-white text-blue-600 ring-1 ring-slate-200"><Globe className="h-4 w-4" /></span><div><div className="flex items-center gap-2"><label htmlFor="local-proxy" className="text-xs font-semibold text-slate-800">网络代理</label><span className="rounded bg-blue-100 px-1.5 py-0.5 text-[9px] font-semibold text-blue-700">自动识别</span></div><p className="mt-1 text-[10px] leading-5 text-slate-500">OpenAI 登录、邮箱取码和业务请求统一使用，修改后会自动保存。</p></div></div><span className={cn('mt-1 text-[10px] font-medium', proxyDraft.trim() ? 'text-emerald-700' : 'text-amber-700')}>{proxyDraft.trim() ? proxyProtocolLabel(proxyDraft) : '未填写'}</span></div><div className="mt-4 flex flex-wrap gap-2"><input id="local-proxy" className="h-10 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" value={proxyDraft} placeholder={DEFAULT_LOCAL_PROXY} onChange={(event) => setProxyDraft(event.target.value)} onBlur={() => saveProxy()} onKeyDown={(event) => { if (event.key === 'Enter') { saveProxy(); void testProxy() } }} /><button className="h-10 rounded-lg border border-slate-300 bg-white px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50" onClick={() => { setProxyDraft(DEFAULT_LOCAL_PROXY); update({ proxy: DEFAULT_LOCAL_PROXY }) }}>填入 7890</button><button className="flex h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50" onClick={() => void autoDetectProxy()} disabled={detectingProxy || testingProxy}>{detectingProxy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Radar className="h-3.5 w-3.5" />}{detectingProxy ? '识别中' : '自动识别'}</button><button className="flex h-10 items-center gap-2 rounded-lg bg-blue-600 px-4 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50" onClick={() => void testProxy()} disabled={testingProxy || detectingProxy}>{testingProxy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5" />}{testingProxy ? '检测中' : '测试连接'}</button></div><p className="mt-2 text-[10px] leading-5 text-slate-500">支持 HTTP、HTTPS、SOCKS4、SOCKS5；可识别 <code>socks://</code>、<code>sk5://</code>、base64 凭证、user:pass@host:port 及 host:port:user:pass。留空时会自动查找本机代理。</p>{serviceStatus?.error && <details className="mt-3"><summary className="cursor-pointer text-[10px] font-medium text-amber-700">查看服务详情</summary><p className="mt-2 break-all rounded-lg bg-amber-50 p-3 font-mono text-[10px] leading-5 text-amber-800">{serviceStatus.error}</p></details>}</div>}
+      {isLocal && <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4"><div className="flex items-start justify-between gap-4"><div className="flex items-start gap-3"><span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-white text-blue-600 ring-1 ring-slate-200"><Globe className="h-4 w-4" /></span><div><div className="flex items-center gap-2"><label htmlFor="local-proxy" className="text-xs font-semibold text-slate-800">网络代理 / 代理池</label><span className="rounded bg-blue-100 px-1.5 py-0.5 text-[9px] font-semibold text-blue-700">支持多行轮询</span></div><p className="mt-1 text-[10px] leading-5 text-slate-500">支持填单条代理，或每行一条代理自动按账号轮询分配；微软邮箱接码默认直连并在异常时自动回退代理。</p></div></div><span className={cn('mt-1 text-[10px] font-medium', proxyDraft.trim() ? 'text-emerald-700' : 'text-amber-700')}>{proxyDraft.trim() ? proxyProtocolLabel(proxyDraft) : '未填写'}</span></div><div className="mt-4 flex flex-wrap items-start gap-2"><textarea id="local-proxy" rows={2} className="min-h-[42px] min-w-0 flex-1 resize-y rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs leading-5 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" value={proxyDraft} placeholder={`${DEFAULT_LOCAL_PROXY}\n（如需代理池，每行一条自动轮询）`} onChange={(event) => setProxyDraft(event.target.value)} onBlur={() => saveProxy()} /><button className="h-10 rounded-lg border border-slate-300 bg-white px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50" onClick={() => { setProxyDraft(DEFAULT_LOCAL_PROXY); update({ proxy: DEFAULT_LOCAL_PROXY }) }}>填入 7890</button><button className="flex h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50" onClick={() => void autoDetectProxy()} disabled={detectingProxy || testingProxy}>{detectingProxy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Radar className="h-3.5 w-3.5" />}{detectingProxy ? '识别中' : '自动识别'}</button><button className="flex h-10 items-center gap-2 rounded-lg bg-blue-600 px-4 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50" onClick={() => void testProxy()} disabled={testingProxy || detectingProxy}>{testingProxy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5" />}{testingProxy ? '检测中' : '测试连接'}</button></div><p className="mt-2 text-[10px] leading-5 text-slate-500">支持 HTTP、HTTPS、SOCKS4、SOCKS5；支持多行代理池轮询（测试连接默认探测第一条节点）。</p>{serviceStatus?.error && <details className="mt-3"><summary className="cursor-pointer text-[10px] font-medium text-amber-700">查看服务详情</summary><p className="mt-2 break-all rounded-lg bg-amber-50 p-3 font-mono text-[10px] leading-5 text-amber-800">{serviceStatus.error}</p></details>}</div>}
       {!isLocal && <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4"><div className="flex items-start justify-between gap-4"><div className="flex items-start gap-3"><span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-white text-blue-600 ring-1 ring-slate-200"><Globe className="h-4 w-4" /></span><div><label htmlFor="third-party-proxy" className="text-xs font-semibold text-slate-800">第三方服务出网代理</label><p className="mt-1 text-[10px] leading-5 text-slate-500">第三方登录接口请求也会通过这里配置的代理发送；支持代理账号密码。</p></div></div><span className="mt-1 text-[10px] font-medium text-slate-500">{proxyDraft.trim() ? proxyProtocolLabel(proxyDraft) : '直连'}</span></div><div className="mt-4 flex flex-wrap gap-2"><input id="third-party-proxy" className="h-10 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" value={proxyDraft} placeholder="http://user:pass@host:port 或 socks5://host:port" onChange={(event) => setProxyDraft(event.target.value)} onBlur={() => saveProxy()} onKeyDown={(event) => { if (event.key === 'Enter') { saveProxy(); void testProxy() } }} /><button className="flex h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50" onClick={() => void autoDetectProxy()} disabled={detectingProxy || testingProxy}>{detectingProxy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Radar className="h-3.5 w-3.5" />}{detectingProxy ? '识别中' : '自动识别'}</button><button className="flex h-10 items-center gap-2 rounded-lg bg-blue-600 px-4 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50" onClick={() => void testProxy()} disabled={testingProxy || detectingProxy}>{testingProxy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5" />}{testingProxy ? '检测中' : '测试连接'}</button></div><p className="mt-2 text-[10px] leading-5 text-slate-500">支持 HTTP、HTTPS、SOCKS4、SOCKS5、协议别名、base64 凭证和常见供应商粘贴格式；留空时自动查找本机代理。</p></div>}
       {!isLocal && <ThirdPartyLoginSettings />}
     </section>
@@ -182,7 +183,7 @@ export function SettingsPanel() {
 
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
       <section className="rounded-xl border border-border bg-card p-5"><SectionHeader icon={Archive} title="账户维护" text="归档与删除的处理方式" /><div className="mt-5 space-y-3"><InfoLine icon={Archive} text="归档账户会保留历史资料，可以随时恢复" /><InfoLine icon={Trash2} text="永久删除会同时清理该账户的本地浏览器数据" /><InfoLine icon={Cpu} text="只有导入或手动更新时才会重新请求账户资料" /></div></section>
-      <section className="rounded-xl border border-border bg-card p-5"><SectionHeader icon={Server} title="导入格式" text="每行输入一个账户" /><div className="mt-5 rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-[11px] leading-7 text-slate-600"><p><span className="text-blue-700">邮箱</span>----邮箱密码</p><p><span className="text-blue-700">邮箱</span>----邮箱密码----GPT 密码</p></div><p className="mt-3 text-[10px] leading-5 text-muted-foreground">第三个字段可选，验证码登录通常只需要前两个字段。</p></section>
+      <section className="rounded-xl border border-border bg-card p-5"><SectionHeader icon={Server} title="导入格式" text="每行输入一个账户" /><div className="mt-5 rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-[11px] leading-7 text-slate-600"><p><span className="text-blue-700">邮箱</span>----邮箱密码</p><p><span className="text-blue-700">邮箱</span>----邮箱密码----GPT 密码</p><p><span className="text-blue-700">微软邮箱</span>----密码----client_id----refresh_token</p></div><p className="mt-3 text-[10px] leading-5 text-muted-foreground">微软四段式自动走 Graph/IMAP OAuth2 接码；未注册 GPT 的邮箱会自动完成协议注册并标记为「新注册」。</p></section>
     </div>
   </div>
 }

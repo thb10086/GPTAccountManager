@@ -53,7 +53,7 @@ export default function App() {
 
   return (
     <div className="consumer-shell flex h-screen min-h-[680px] overflow-hidden bg-[#f6f7f9] text-foreground">
-      <aside className="flex w-[224px] shrink-0 flex-col border-r border-slate-200 bg-white px-3 py-4 xl:w-[232px]">
+      <aside className="flex w-[208px] shrink-0 flex-col border-r border-slate-200 bg-white px-3 py-4 xl:w-[220px]">
         <div className="flex items-center gap-3 px-3 py-2">
           <span className="grid h-10 w-10 shrink-0 place-items-center rounded-[10px] bg-blue-600 text-white shadow-sm"><Layers3 className="h-5 w-5" strokeWidth={2.2} /></span>
           <div><p className="text-[13px] font-semibold leading-5 text-slate-950">GPT 账户助手</p><p className="text-[10px] font-medium text-slate-500">账户与充值工具</p></div>
@@ -72,7 +72,7 @@ export default function App() {
       </aside>
 
       <div className="min-w-0 flex flex-1 flex-col overflow-hidden">
-        {activeModule === 'accounts' && <div className="flex min-h-0 flex-1"><aside className="w-[350px] shrink-0 border-r border-border/80 bg-[#fbfbfd] xl:w-[380px]"><AccountPanel /></aside><main className="min-w-0 flex-1 overflow-hidden"><DetailPanel /></main></div>}
+        {activeModule === 'accounts' && <div className="flex min-h-0 flex-1"><aside className="w-[368px] shrink-0 border-r border-border/80 bg-[#fbfbfd] xl:w-[396px]"><AccountPanel /></aside><main className="min-w-0 flex-1 overflow-hidden"><DetailPanel /></main></div>}
         <Suspense fallback={<ModuleFallback />}>
           {activeModule === 'recharge' && <main className="h-full overflow-y-auto px-8 py-7"><RechargeCenter /></main>}
           {activeModule === 'refund' && <main className="h-full overflow-y-auto px-5 py-6 xl:px-8"><RefundCenter /></main>}

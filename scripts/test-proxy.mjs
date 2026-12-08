@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import {
   normalizeProxyAddress,
+  normalizeProxyPoolText,
+  parseProxyPool,
   parseSystemProxyCandidates,
   proxyProtocolLabel,
   toChromiumProxyRules,
   validateProxyAddress,
+  validateProxyPool,
 } from '../src/lib/proxy.ts'
 
 assert.equal(normalizeProxyAddress('sk5://proxy.example:1080'), 'socks5://proxy.example:1080')
@@ -64,4 +67,15 @@ assert.deepEqual(
   parseSystemProxyCandidates('SOCKS5 127.0.0.1:1080; PROXY 127.0.0.1:7890'),
   ['socks5://127.0.0.1:1080', 'http://127.0.0.1:7890'],
 )
-console.log('proxy formats passed (vendor paste formats, base64 auth, protocol aliases, system rules and Chromium rules)')
+assert.deepEqual(
+  parseProxyPool('# comment\nhttp://127.0.0.1:7890\nsk5://proxy.example:1080\nhttp://127.0.0.1:7890'),
+  ['http://127.0.0.1:7890', 'socks5://proxy.example:1080'],
+)
+assert.equal(
+  normalizeProxyPoolText('127.0.0.1:7890\nsk5://proxy.example:1080'),
+  'http://127.0.0.1:7890\nsocks5://proxy.example:1080',
+)
+assert.equal(validateProxyPool('http://127.0.0.1:7890\nsocks5://proxy.example:1080'), null)
+assert.match(validateProxyPool('http://127.0.0.1:7890\nftp://bad.example:21') || '', /第 2 条代理/)
+assert.equal(proxyProtocolLabel('http://127.0.0.1:7890\nsocks5://proxy.example:1080'), '代理池（2 个节点轮询）')
+console.log('proxy formats passed (vendor paste formats, base64 auth, protocol aliases, multi-proxy pool, system rules and Chromium rules)')

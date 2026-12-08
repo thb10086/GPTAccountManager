@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import type { ImportSettings, RechargeSettings } from '../types'
-import { normalizeProxyAddress } from '../lib/proxy'
+import { normalizeProxyPoolText } from '../lib/proxy'
 
 const STORAGE_KEY = 'gpt_account_manager_settings_v1'
 const LOCAL_PROXY_MIGRATION_KEY = 'gpt_account_manager_local_proxy_v1'
@@ -44,7 +44,7 @@ function clampInteger(value: unknown, minimum: number, maximum: number, fallback
 }
 
 function normalizeProxy(value: unknown): string {
-  return normalizeProxyAddress(value)
+  return normalizeProxyPoolText(value)
 }
 
 function normalizeServiceUrl(value: unknown): string {
@@ -56,7 +56,7 @@ function normalizeServiceUrl(value: unknown): string {
 function normalizeImportSettings(value: Partial<ImportSettings> = {}): ImportSettings {
   return {
     concurrency: clampInteger(value.concurrency, 1, 24, DEFAULT_IMPORT_SETTINGS.concurrency),
-    openaiConcurrency: clampInteger(value.openaiConcurrency, 1, 3, DEFAULT_IMPORT_SETTINGS.openaiConcurrency),
+    openaiConcurrency: clampInteger(value.openaiConcurrency, 1, 12, DEFAULT_IMPORT_SETTINGS.openaiConcurrency),
     batchSize: clampInteger(value.batchSize, 5, 200, DEFAULT_IMPORT_SETTINGS.batchSize),
     retryCount: clampInteger(value.retryCount, 0, 3, DEFAULT_IMPORT_SETTINGS.retryCount),
     loginMethod: value.loginMethod === 'thirdparty' ? 'thirdparty' : 'local',

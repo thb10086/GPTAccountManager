@@ -223,7 +223,9 @@ export function toChromiumProxyRules(value: unknown): string {
 }
 
 export function proxyProtocolLabel(value: unknown): string {
-  const text = normalizeProxyAddress(value)
+  const pool = parseProxyPool(value)
+  if (pool.length > 1) return `代理池（${pool.length} 个节点轮询）`
+  const text = pool[0] || normalizeProxyAddress(value)
   if (!text) return '未设置'
   try {
     const protocol = new URL(text).protocol.toLowerCase()
@@ -231,6 +233,48 @@ export function proxyProtocolLabel(value: unknown): string {
   } catch {
     return '待检查'
   }
+}
+
+/**
+ * 解析单条代理或多行代理池（每行一条代理，支持 # 注释与空行）。
+ * 若仅输入单条代理，返回长度为 1 的数组；留空返回空数组。
+ */
+export function parseProxyPool(value: unknown): string[] {
+  if (typeof value !== 'string' || !value.trim()) return []
+  const rawLines = value
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'))
+  const normalized: string[] = []
+  for (const line of rawLines) {
+    const entry = normalizeProxyAddress(line)
+    if (entry && !normalized.includes(entry)) normalized.push(entry)
+  }
+  return normalized
+}
+
+/** 规范化代理输入框文本：单条返回规范 URL，多行返回每行一条规范 URL。 */
+export function normalizeProxyPoolText(value: unknown): string {
+  const pool = parseProxyPool(value)
+  if (pool.length <= 1) return pool[0] || normalizeProxyAddress(value)
+  return pool.join('\n')
+}
+
+/** 校验单条或多行代理池，任一行不合法时返回明确中文错误。 */
+export function validateProxyPool(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const rawLines = value
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'))
+  if (rawLines.length <= 1) return validateProxyAddress(rawLines[0] || '')
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const error = validateProxyAddress(rawLines[i])
+    if (error) return `第 ${i + 1} 条代理格式错误：${error}`
+  }
+  return null
 }
 
 /**

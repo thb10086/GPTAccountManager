@@ -7,17 +7,20 @@ from pydantic import BaseModel, Field
 
 
 class OtpAccount(BaseModel):
-    """单个邮箱账户（支持自定义 IMAP 覆盖）。"""
+    """单个邮箱账户（支持自定义 IMAP 覆盖及微软 OAuth2 令牌）。"""
 
     email: str
-    password: str
+    password: str = ""
     # 可选：覆盖自动解析的 IMAP 配置（自定义域名场景）
     imap_host: Optional[str] = None
     imap_port: Optional[int] = None
     use_ssl: Optional[bool] = None
     # 可选：邮箱 2FA/TOTP 密钥（GMX 等需要两步验证的邮箱登录）。
     totp_secret: Optional[str] = None
-    # 可选：本次请求使用的 HTTP/SOCKS 代理（mail.com 移动 API 与 IMAP）。
+    # 可选：微软邮箱 OAuth2 凭据（email----password----client_id----refresh_token）。
+    ms_client_id: Optional[str] = None
+    ms_refresh_token: Optional[str] = None
+    # 可选：本次请求使用的 HTTP/SOCKS 代理（mail.com 移动 API、微软 Graph 与 IMAP）。
     # 留空则回退 settings.proxy。
     proxy: Optional[str] = None
 
@@ -40,6 +43,8 @@ class OtpResult(BaseModel):
     provider: str = ""
     email_preview: Optional[EmailPreview] = None
     links: list[str] = Field(default_factory=list)
+    # 若微软邮箱在取码刷新时轮换了 refresh_token，透传给上层回写持久化
+    ms_refresh_token: Optional[str] = None
     error: Optional[str] = None
     elapsed_ms: int = 0
 

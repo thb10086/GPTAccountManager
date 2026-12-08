@@ -13,10 +13,17 @@ const candidates = [
   'python',
 ].filter(Boolean)
 
+const verifyImportScript = [
+  'import PyInstaller, curl_cffi, fastapi, psycopg, certifi',
+  'from curl_cffi import requests as r',
+  's = r.Session(impersonate="chrome136")',
+  's.close()',
+].join('; ')
+
 let python = ''
 for (const candidate of candidates) {
   if (candidate !== 'python' && !existsSync(candidate)) continue
-  const probe = spawnSync(candidate, ['-c', 'import PyInstaller, curl_cffi, fastapi'], {
+  const probe = spawnSync(candidate, ['-c', verifyImportScript], {
     cwd: serviceDir,
     windowsHide: true,
     stdio: 'ignore',
@@ -28,7 +35,7 @@ for (const candidate of candidates) {
 }
 
 if (!python) {
-  console.error('未找到具备打包依赖的 Python。请先执行：python -m pip install -r login-service/requirements-build.txt')
+  console.error('未找到具备完整打包依赖（PyInstaller + curl_cffi[chrome136] + fastapi + psycopg + certifi）的 Python。请先执行：python -m pip install -U -r login-service/requirements-build.txt')
   process.exit(1)
 }
 

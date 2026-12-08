@@ -3,6 +3,7 @@ import type { StoreApi } from 'zustand'
 import type { AccountCredentials, AccountImportProgressItem, AccountInfo, AccountMetadata, AccountRecord, AccountSnapshot, ActiveAccountStatus, ArchiveMetadata, CodexUsage, CredentialSessionResult, ImportProgress, LoginProviderConfig, PartnerRechargeJob, PaymentLinkOptions, PaymentLinkRecord, RechargeToken, SingleFetchExtra, TokenImportProgressItem } from '../types'
 import { useSettingsStore } from './settings'
 import { parseAccountTextAsync } from '../lib/account-parser-async'
+import { parseProxyPool } from '../lib/proxy'
 import { summarizeTokenImport } from '../lib/token-import'
 import {
   DEFAULT_ACCESS_TOKEN_MIN_VALIDITY_MS,
@@ -75,6 +76,15 @@ type ImportedSnapshotUpdate = {
   password: string
   snapshot: AccountSnapshot
   profilePending?: boolean
+}
+
+type ImportedFailureUpdate = {
+  id: string
+  error: string
+  registrationStatus?: AccountRecord['registrationStatus']
+  failedStage?: string
+  msRefreshToken?: string
+  registeredPassword?: string
 }
 
 type ProfileEnrichmentTask = { id: string; accessToken: string; proxy: string }
@@ -160,7 +170,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       return [{
         id: account.id,
         accessToken,
-        proxy: currentProviderConfig(account.loginProvider).proxy || '',
+        proxy: parseProxyPool(currentProviderConfig(account.loginProvider).proxy)[0] || '',
       }]
     }))
     schedulePendingImportResume()
@@ -172,7 +182,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
     const taskId = `account-import-${globalThis.crypto?.randomUUID?.() || Date.now()}`
     activeImportTaskId = taskId
     const settings = useSettingsStore.getState().importSettings
-    const provider = currentProviderConfig()
+    let provider = currentProviderConfig()
     set({ importProgress: {
       ...emptyProgress,
       running: true,
@@ -200,7 +210,10 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       if (isAccountComplete(existing || {}) && !hasCredentialInputChanged(existing, entry) && !oauthIncomplete) skipped.push(entry)
       else pending.push(entry)
     }
-    const requestConcurrency = settings.loginMethod === 'local' ? 1 : settings.concurrency
+    const hasMicrosoftOAuth = pending.some((entry) => Boolean(entry.msClientId && entry.msRefreshToken))
+    const effectiveLoginMethod = hasMicrosoftOAuth ? 'local' : settings.loginMethod
+    if (hasMicrosoftOAuth) provider = currentProviderConfig('local')
+    const requestConcurrency = effectiveLoginMethod === 'local' ? 1 : settings.concurrency
     const concurrency = Math.min(requestConcurrency, Math.ceil(pending.length / settings.batchSize))
     const progress: ImportProgress = {
       ...emptyProgress,
@@ -208,7 +221,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       total: parsed.length,
       current: skipped.length,
       skipped: skipped.length,
-      concurrency: settings.loginMethod === 'local' ? settings.concurrency : concurrency,
+      concurrency: effectiveLoginMethod === 'local' ? settings.concurrency : concurrency,
       batchSize: settings.batchSize,
       round: 1,
       totalRounds: settings.retryCount + 1,
@@ -266,6 +279,8 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
           mailboxPassword: entry.mailboxPassword ?? existing?.mailboxPassword,
           openaiPassword: entry.openaiPassword ?? existing?.openaiPassword,
           totpSecret: entry.totpSecret ?? existing?.totpSecret,
+          msClientId: entry.msClientId ?? existing?.msClientId,
+          msRefreshToken: entry.msRefreshToken ?? existing?.msRefreshToken,
           sortOrder: existing?.sortOrder ?? nextSortOrder + pendingOrder++,
           group: group || existing?.group || '',
           importedAt: existing?.importedAt || now,
@@ -305,7 +320,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
     }
 
     if (
-      settings.loginMethod === 'local' &&
+      effectiveLoginMethod === 'local' &&
       window.electronAPI.startAccountFetchJob &&
       window.electronAPI.pollAccountFetchJob
     ) {
@@ -426,7 +441,14 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
             consecutivePollFailures = 0
             const itemPatches = new Map<string, Partial<AccountImportProgressItem>>()
             const snapshots: ImportedSnapshotUpdate[] = []
-            const failures: Array<{ id: string; error: string }> = []
+            const failures: ImportedFailureUpdate[] = []
+            const rotatedCredentialUpdates: Array<{
+              id: string
+              msRefreshToken?: string
+              registeredPassword?: string
+              registrationStatus?: AccountRecord['registrationStatus']
+              failedStage?: string
+            }> = []
             for (const event of polled.data.events) {
               const email = String(event.email || '').trim().toLowerCase()
               if (!email || !roundByEmail.has(email)) continue
@@ -457,8 +479,23 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
                 continue
               }
               const error = event.error || event.detail || '账户登录失败'
+              // 即使本轮失败，只要微软已轮换 RT 或已创建 GPT 密码，就先更新到下轮输入与本地库，避免重跑丢失最新凭据
+              if (event.msRefreshToken || event.registeredPassword || (event.registrationStatus && event.registrationStatus !== 'unknown')) {
+                rotatedCredentialUpdates.push({
+                  id: email,
+                  msRefreshToken: event.msRefreshToken,
+                  registeredPassword: event.registeredPassword,
+                  registrationStatus: event.registrationStatus,
+                  failedStage: event.failedStage,
+                })
+              }
               if (round <= settings.retryCount && isRetryableImportError(error)) {
-                nextRound.push({ ...source, error })
+                const updatedEntry = {
+                  ...source.entry,
+                  msRefreshToken: event.msRefreshToken || source.entry.msRefreshToken,
+                  openaiPassword: event.registeredPassword || source.entry.openaiPassword,
+                }
+                nextRound.push({ ...source, entry: updatedEntry, error })
                 itemPatches.set(email, {
                   status: 'queued',
                   stage: 'retry_wait',
@@ -468,7 +505,14 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
                   error,
                 })
               } else {
-                failures.push({ id: email, error })
+                failures.push({
+                  id: email,
+                  error,
+                  registrationStatus: event.registrationStatus,
+                  failedStage: event.failedStage,
+                  msRefreshToken: event.msRefreshToken,
+                  registeredPassword: event.registeredPassword,
+                })
                 itemPatches.set(email, {
                   status: event.status === 'canceled' ? 'canceled' : 'failed',
                   stage: event.status === 'canceled' ? 'canceled' : 'failed',
@@ -480,7 +524,37 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
               }
             }
 
-            const changedAccounts = applyImportResultsToStore(snapshots, failures, set, provider.method)
+            let changedAccounts = applyImportResultsToStore(snapshots, failures, set, provider.method)
+            if (rotatedCredentialUpdates.length) {
+              const failureIds = new Set(failures.map((item) => item.id))
+              const retryOnlyUpdates = new Map(
+                rotatedCredentialUpdates
+                  .filter((item) => !failureIds.has(item.id))
+                  .map((item) => [item.id, item])
+              )
+              if (retryOnlyUpdates.size) {
+                const retryPersisted: AccountRecord[] = []
+                set((state) => ({
+                  accounts: state.accounts.map((item) => {
+                    const patch = retryOnlyUpdates.get(item.id)
+                    if (!patch) return item
+                    const next: AccountRecord = {
+                      ...item,
+                      msRefreshToken: patch.msRefreshToken || item.msRefreshToken,
+                      openaiPassword: patch.registeredPassword || item.openaiPassword,
+                      registrationStatus: (patch.registrationStatus && patch.registrationStatus !== 'unknown')
+                        ? patch.registrationStatus
+                        : item.registrationStatus,
+                      lastErrorStage: patch.failedStage || item.lastErrorStage,
+                      updatedAt: new Date().toISOString(),
+                    }
+                    retryPersisted.push(next)
+                    return next
+                  }),
+                }))
+                changedAccounts = [...changedAccounts, ...retryPersisted]
+              }
+            }
             set((state) => ({ importProgress: {
               ...state.importProgress,
               current: state.importProgress.current + snapshots.length + failures.length,
@@ -494,10 +568,11 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
               // delta immediately instead of waiting for the slowest account/job.
               await persistAccounts(changedAccounts)
             }
+            const primaryEnrichProxy = parseProxyPool(provider.proxy)[0] || ''
             enqueueProfileEnrichment(snapshots.filter((item) => item.profilePending).map((item) => ({
               id: item.id,
               accessToken: item.snapshot.credentials.accessToken,
-              proxy: provider.proxy || '',
+              proxy: primaryEnrichProxy,
             })))
             afterEventId = Math.max(
               afterEventId,
@@ -635,7 +710,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
             enqueueProfileEnrichment(snapshots.filter((item) => item.profilePending).map((item) => ({
               id: item.id,
               accessToken: item.snapshot.credentials.accessToken,
-              proxy: provider.proxy || '',
+              proxy: parseProxyPool(provider.proxy)[0] || '',
             })))
           }
         }
@@ -768,6 +843,8 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
               record.mailboxPassword = entry.mailboxPassword || existing?.mailboxPassword
               record.openaiPassword = entry.openaiPassword || existing?.openaiPassword
               record.totpSecret = entry.totpSecret || existing?.totpSecret
+              record.msClientId = entry.msClientId || existing?.msClientId
+              record.msRefreshToken = entry.msRefreshToken || existing?.msRefreshToken
               record.loginProvider = 'local'
               set((state) => ({ accounts: upsertRecord(state.accounts, record), selectedAccountId: record.id }))
               await persistAccounts(get().accounts)
@@ -787,6 +864,8 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
             record.mailboxPassword = entry.mailboxPassword || existing?.mailboxPassword
             record.openaiPassword = entry.openaiPassword || existing?.openaiPassword
             record.totpSecret = entry.totpSecret || existing?.totpSecret
+            record.msClientId = entry.msClientId || existing?.msClientId
+            record.msRefreshToken = entry.msRefreshToken || existing?.msRefreshToken
             record.loginProvider = 'local'
             set((state) => ({ accounts: upsertRecord(state.accounts, record), selectedAccountId: record.id }))
             await persistAccounts(get().accounts)
@@ -993,7 +1072,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       const account = get().accounts.find((item) => item.id === id)
       if (!account || account.status === 'archived') return false
       const provider = { ...currentProviderConfig('local'), method: 'local' as const }
-      const proxy = provider.proxy
+      const proxy = parseProxyPool(provider.proxy)[0] || ''
 
       const outcome = await completeOAuthWithoutBrowser({
         refreshToken: account.credentials?.oauthRefreshToken,
@@ -1004,14 +1083,17 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
           if (!window.electronAPI?.fetchAccountSnapshot) {
             return { success: false, error: '请在桌面客户端中补全 OAuth 凭证' }
           }
-          if (!account.password) {
-            return { success: false, error: '账户缺少登录密码，请先在编辑账户中补充' }
+          const hasMsOAuth = Boolean(account.msClientId && account.msRefreshToken)
+          if (!account.password && !hasMsOAuth) {
+            return { success: false, error: '账户缺少登录密码或微软邮箱令牌，请先在编辑账户中补充' }
           }
           const mailboxPassword = account.mailboxPassword || account.password
           return await window.electronAPI.fetchAccountSnapshot(account.email, account.password, taskId, {
             mailboxPassword,
             openaiPassword: account.openaiPassword,
             totpSecret: account.totpSecret,
+            msClientId: account.msClientId,
+            msRefreshToken: account.msRefreshToken,
             provider,
             includeOAuth: true,
           })
@@ -1091,8 +1173,9 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       if (!window.electronAPI?.fetchAccountSnapshot) return 'unavailable'
 
       const mailboxPassword = account.mailboxPassword || account.password
-      if (!mailboxPassword) {
-        const message = '充值已完成；缺少邮箱密码，无法自动读取 OTP 获取 Codex OAuth 凭证'
+      const hasMsOAuth = Boolean(account.msClientId && account.msRefreshToken)
+      if (!mailboxPassword && !hasMsOAuth) {
+        const message = '充值已完成；缺少邮箱密码或微软邮箱令牌，无法自动读取 OTP 获取 Codex OAuth 凭证'
         set((state) => ({ accounts: state.accounts.map((item) => item.id === id && item.credentials
           ? { ...item, credentials: { ...item.credentials, oauthError: message }, updatedAt: new Date().toISOString() }
           : item) }))
@@ -1109,6 +1192,8 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
           mailboxPassword,
           openaiPassword: account.openaiPassword,
           totpSecret: account.totpSecret,
+          msClientId: account.msClientId,
+          msRefreshToken: account.msRefreshToken,
           provider: { ...currentProviderConfig('local'), method: 'local' },
           includeOAuth: true,
         })
@@ -1155,11 +1240,11 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       if (!latest || latest.status === 'archived') throw new Error('当前账户不可用')
       const refreshCookie = latest.credentials?.refreshCookie
       if (!refreshCookie || !window.electronAPI?.resolveSessionToken) {
-        throw new Error(latest.password
-          ? 'Web Session 已失效或缺失，请重新登录'
+        throw new Error((latest.password || (latest.msClientId && latest.msRefreshToken))
+          ? 'Web Session 已失效或缺失，请点击“更新资料”重新登录'
           : 'Access Token 已过期且没有 Web Session，请重新导入 Token')
       }
-      const proxy = currentProviderConfig(latest.loginProvider).proxy
+      const proxy = parseProxyPool(currentProviderConfig(latest.loginProvider).proxy)[0] || ''
       const result = await window.electronAPI.resolveSessionToken(refreshCookie, proxy)
       if (!result.success || !result.data) throw new Error(result.error || 'Web Session 续签失败')
 
@@ -1195,7 +1280,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
     // valid. Session-backed accounts additionally rotate/renew the Access Token.
     if (!account.credentials?.refreshCookie && isAccessTokenFresh(account.credentials?.accessToken || '', 0)) {
       try {
-        const proxy = currentProviderConfig(account.loginProvider).proxy
+        const proxy = parseProxyPool(currentProviderConfig(account.loginProvider).proxy)[0] || ''
         const response = await window.electronAPI?.refreshAccountInfo(account.credentials!.accessToken, proxy)
         if (!response?.success || !response.data) throw new Error(response?.error || '账户资料刷新失败')
         await get().updateAccountInfo(id, response.data)
@@ -1235,7 +1320,8 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
     }
 
     // 慢路径：完整重登（第三方聚合服务，或本地协议登录——本地会再走一次邮箱 OTP）
-    if (!account.password) {
+    const hasMsOAuth = Boolean(account.msClientId && account.msRefreshToken)
+    if (!account.password && !hasMsOAuth) {
       markImportFailure(account.email, account.credentials?.refreshCookie
         ? 'Web Session 已失效且没有账号密码，请重新导入 Token'
         : 'Access Token 已过期且没有 Web Session，请重新导入 Token', set)
@@ -1246,7 +1332,9 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       mailboxPassword: account.mailboxPassword,
       openaiPassword: account.openaiPassword,
       totpSecret: account.totpSecret,
-      provider: currentProviderConfig(account.loginProvider),
+      msClientId: account.msClientId,
+      msRefreshToken: account.msRefreshToken,
+      provider: currentProviderConfig(hasMsOAuth ? 'local' : account.loginProvider),
     })
   },
 
@@ -1269,7 +1357,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       return false
     }
     try {
-      const proxy = currentProviderConfig(account.loginProvider).proxy
+      const proxy = parseProxyPool(currentProviderConfig(account.loginProvider).proxy)[0] || ''
       const result = await window.electronAPI.getCodexUsage(
         codexAccessToken,
         account.accountInfo?.accountId,
@@ -1301,7 +1389,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
     }
     if (!window.electronAPI?.consumeCodexResetCredit || !window.electronAPI.getCodexUsage) return false
     try {
-      const proxy = currentProviderConfig(account.loginProvider).proxy
+      const proxy = parseProxyPool(currentProviderConfig(account.loginProvider).proxy)[0] || ''
       const consumed = await window.electronAPI.consumeCodexResetCredit(
         codexAccessToken,
         account.accountInfo?.accountId,
@@ -1345,6 +1433,8 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
               password: metadata.password?.trim() || account.password,
               mailboxPassword: metadata.mailboxPassword?.trim() || account.mailboxPassword,
               openaiPassword: metadata.openaiPassword?.trim() || account.openaiPassword,
+              msClientId: metadata.msClientId?.trim() || account.msClientId,
+              msRefreshToken: metadata.msRefreshToken?.trim() || account.msRefreshToken,
               updatedAt: new Date().toISOString(),
             }
           : account
@@ -1375,7 +1465,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
     if (!account) throw new Error('未找到当前账户')
     if (account.status === 'archived') throw new Error('请先恢复归档账户，再生成支付链接')
     if (!window.electronAPI) throw new Error('请在 Electron 桌面端中生成支付链接')
-    const proxy = currentProviderConfig(account.loginProvider).proxy
+    const proxy = parseProxyPool(currentProviderConfig(account.loginProvider).proxy)[0] || ''
     let accessToken = await get().ensureFreshAccessToken(id)
     let result = await window.electronAPI.createPhilippinesPaymentLink(accessToken, proxy, options)
     // A token can be revoked before its JWT exp. Renew once on a definitive
@@ -1804,7 +1894,7 @@ function applySnapshotsToStore(
 
 function applyImportResultsToStore(
   updates: ImportedSnapshotUpdate[],
-  failures: Array<{ id: string; error: string }>,
+  failures: ImportedFailureUpdate[],
   set: StoreApi<AccountStore>['setState'],
   provider?: LoginProviderConfig['method']
 ): AccountRecord[] {
@@ -1814,16 +1904,32 @@ function applyImportResultsToStore(
     ...update,
     snapshot: normalizeSnapshot(update.snapshot, update.email),
   }]))
-  const failuresById = new Map(failures.map((item) => [item.id.toLowerCase(), item.error]))
+  const failuresById = new Map(failures.map((item) => [item.id.toLowerCase(), item]))
   const changed: AccountRecord[] = []
   set((state) => ({
     accounts: state.accounts.map((item) => {
       const update = byId.get(item.id)
       if (update) {
+        const rotatedMsRefreshToken = update.snapshot.credentials.msRefreshToken
+        const registeredPassword = update.snapshot.credentials.registeredPassword
+        const newlyRegistered = Boolean(
+          update.snapshot.credentials.newlyRegistered
+          || update.snapshot.credentials.registrationStatus === 'newly_registered'
+        )
+        const resolvedRegStatus = newlyRegistered
+          ? 'newly_registered'
+          : (update.snapshot.credentials.registrationStatus && update.snapshot.credentials.registrationStatus !== 'unknown'
+            ? update.snapshot.credentials.registrationStatus
+            : (item.registrationStatus || (provider === 'local' ? 'existing' : undefined)))
         const next: AccountRecord = {
             ...item,
             email: update.snapshot.accountInfo.email || update.email,
-            password: update.password,
+            password: update.password || item.password || registeredPassword || '',
+            openaiPassword: registeredPassword || item.openaiPassword,
+            msRefreshToken: rotatedMsRefreshToken || item.msRefreshToken,
+            registrationStatus: resolvedRegStatus,
+            registeredAt: newlyRegistered ? (item.registeredAt || now) : item.registeredAt,
+            lastErrorStage: undefined,
             loginProvider: provider || item.loginProvider,
             credentials: update.snapshot.credentials,
             accountInfo: update.snapshot.accountInfo,
@@ -1837,9 +1943,20 @@ function applyImportResultsToStore(
         changed.push(next)
         return next
       }
-      const error = failuresById.get(item.id)
-      if (error === undefined) return item
-      const next: AccountRecord = { ...item, status: 'error', error, updatedAt: now }
+      const failure = failuresById.get(item.id)
+      if (!failure) return item
+      const next: AccountRecord = {
+        ...item,
+        status: 'error',
+        error: failure.error,
+        msRefreshToken: failure.msRefreshToken || item.msRefreshToken,
+        openaiPassword: failure.registeredPassword || item.openaiPassword,
+        registrationStatus: (failure.registrationStatus && failure.registrationStatus !== 'unknown')
+          ? failure.registrationStatus
+          : item.registrationStatus,
+        lastErrorStage: failure.failedStage || item.lastErrorStage,
+        updatedAt: now,
+      }
       changed.push(next)
       return next
     }),
@@ -1901,7 +2018,11 @@ async function fetchSnapshotWithRetry(
 }
 
 function isRetryableImportError(message: string) {
-  return /超时|内部错误|网络|暂时|繁忙|连接失败|连接被远端中断|ERR_CONNECTION_|ECONNRESET|未返回\s*Access Token|HTTP\s*(?:429|5\d\d)|fetch|Cloudflare|浏览器验证/i.test(message)
+  // 确定性错误直接快速失败，避免白白占用重试轮次与并发槽位
+  if (/Refresh Token\s*(?:已失效|无效)|client_id\s*无效|要求绑定手机号|人机验证|不支持\s*OpenAI|限制注册|停用或封禁|要求\s*GPT\s*密码|只提供邮箱密码|邮箱或密码错误|未开启自动注册|任务已取消/i.test(message)) {
+    return false
+  }
+  return /超时|内部错误|网络|暂时|繁忙|限流|风控|连接失败|连接被远端中断|ERR_CONNECTION_|ECONNRESET|未返回\s*Access Token|HTTP\s*(?:429|5\d\d)|AADSTS50196|AADSTS90033|fetch|Cloudflare|浏览器验证|验证码无效或已过期|会话已过期|curl\s*\d+|TLS/i.test(message)
 }
 
 function wait(milliseconds: number) {
@@ -2128,11 +2249,16 @@ function currentProviderConfig(preferredMethod?: LoginProviderConfig['method']):
   }
 }
 
-function hasCredentialInputChanged(existing: AccountRecord | undefined, entry: { password: string; mailboxPassword?: string; openaiPassword?: string }) {
+function hasCredentialInputChanged(
+  existing: AccountRecord | undefined,
+  entry: { password: string; mailboxPassword?: string; openaiPassword?: string; msClientId?: string; msRefreshToken?: string }
+) {
   if (!existing) return true
   return existing.password !== entry.password ||
     Boolean(entry.mailboxPassword && entry.mailboxPassword !== existing.mailboxPassword) ||
-    Boolean(entry.openaiPassword && entry.openaiPassword !== existing.openaiPassword)
+    Boolean(entry.openaiPassword && entry.openaiPassword !== existing.openaiPassword) ||
+    Boolean(entry.msClientId && entry.msClientId !== existing.msClientId) ||
+    Boolean(entry.msRefreshToken && entry.msRefreshToken !== existing.msRefreshToken)
 }
 
 function isInvalidSessionError(message: string) {

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
+
+RegistrationStatus = Literal["newly_registered", "existing", "unregistered", "unknown"]
 
 
 class LoginStatus(str, Enum):
@@ -22,15 +24,20 @@ class LoginStatus(str, Enum):
 
 
 class LoginRequest(BaseModel):
-    """单账户登录请求。"""
+    """单账户登录/自动注册请求。"""
 
     email: str
-    # OpenAI 账号密码
-    password: str
+    # OpenAI 账号密码（passwordless 或纯微软 RT 导入时可为空）
+    password: str = ""
     # 邮箱/IMAP 密码（用于取 OTP）；留空则复用 password
     email_password: Optional[str] = None
     # 邮箱 2FA/TOTP 密钥（GMX 等需要两步验证的邮箱）
     totp_secret: Optional[str] = None
+    # 微软邮箱 OAuth2 凭据（email----password----client_id----refresh_token）
+    ms_client_id: Optional[str] = None
+    ms_refresh_token: Optional[str] = None
+    # 若该邮箱尚未注册 ChatGPT/OpenAI 账号，自动走完注册流程
+    auto_register: bool = True
     # 邮箱 IMAP 覆盖（自定义域名场景）
     imap_host: Optional[str] = None
     imap_port: Optional[int] = None
@@ -60,6 +67,14 @@ class LoginCredentials(BaseModel):
     oauth_id_token: str = ""
     oauth_expires_at: str = ""
     oauth_error: str = ""
+    # 微软邮箱刷新令牌轮换后的新值（有值时由桌面端回写持久化）
+    ms_refresh_token: str = ""
+    # 未注册账号自动注册时设置的 GPT 密码（有值时回写账户库）
+    registered_password: str = ""
+    # 本次导入是否触发并完成了新账号注册
+    newly_registered: bool = False
+    # 明确区分新注册 / 已有 GPT 账号 / 未完成注册 / 未知
+    registration_status: RegistrationStatus = "unknown"
 
 
 class OAuthRefreshRequest(BaseModel):
@@ -83,6 +98,13 @@ class LoginResult(BaseModel):
     credentials: Optional[LoginCredentials] = None
     # 若发生 OTP，记录取到的验证码（便于排查）
     otp_code: Optional[str] = None
+    # 账号注册态（即使中途失败也可回传已探测到的状态，避免丢失生命周期上下文）
+    registration_status: RegistrationStatus = "unknown"
+    # 失败时停留在哪一个协议阶段（connecting_mailbox/sending_otp/waiting_otp/completing_profile 等）
+    failed_stage: str = ""
+    # 即使登录/注册中途失败，也要把微软轮换后的 RT 或已创建的 GPT 密码回传落库
+    ms_refresh_token: str = ""
+    registered_password: str = ""
     error: Optional[str] = None
     elapsed_ms: int = 0
 
@@ -93,7 +115,7 @@ class BatchLoginRequest(BaseModel):
     accounts: list[LoginRequest]
     concurrency: Optional[int] = None
     mailbox_concurrency: Optional[int] = Field(default=None, ge=1)
-    openai_concurrency: Optional[int] = Field(default=None, ge=1, le=3)
+    openai_concurrency: Optional[int] = Field(default=None, ge=1, le=12)
     task_id: Optional[str] = None
 
 
@@ -134,7 +156,7 @@ class LoginJobCreateRequest(BaseModel):
     # Legacy compatibility alias for mailbox_concurrency.
     concurrency: Optional[int] = Field(default=None, ge=1)
     mailbox_concurrency: Optional[int] = Field(default=None, ge=1)
-    openai_concurrency: Optional[int] = Field(default=None, ge=1, le=3)
+    openai_concurrency: Optional[int] = Field(default=None, ge=1, le=12)
     task_id: Optional[str] = None
 
 

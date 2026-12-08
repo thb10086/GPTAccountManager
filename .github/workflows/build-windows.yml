@@ -1,0 +1,68 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            login-service/requirements.txt
+            login-service/requirements-build.txt
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m venv login-service/.venv
+          login-service/.venv/Scripts/python.exe -m pip install --upgrade pip
+          login-service/.venv/Scripts/python.exe -m pip install -r login-service/requirements-build.txt
+
+      - name: Run regression tests
+        shell: pwsh
+        run: |
+          login-service/.venv/Scripts/pytest.exe login-service/tests/ -q
+          $env:NODE_OPTIONS = "--experimental-strip-types"
+          node scripts/test-microsoft-import.mjs
+          npm run test:proxy
+
+      - name: Package Windows x64 NSIS installer
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run package
+
+      - name: List release artifacts
+        shell: pwsh
+        run: Get-ChildItem -Path release -File | Select-Object Name, Length, LastWriteTime
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GPTAccountManager-Windows-x64-Setup
+          path: |
+            release/*.exe
+            release/*.blockmap
+          if-no-files-found: error

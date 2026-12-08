@@ -189,10 +189,14 @@ export function DetailPanel() {
               {(account.accountInfo?.name || account.email).slice(0, 1).toUpperCase()}
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="truncate text-lg font-semibold tracking-tight text-slate-900">{account.displayName || account.accountInfo?.name || account.email.split('@')[0]}</h2>
                 <PlanBadge plan={account.accountInfo?.planType} />
-                {isArchived && <span className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-500"><Archive className="h-3 w-3" />已归档</span>}
+                <RegistrationBadge account={account} />
+                {account.msClientId && account.msRefreshToken && (
+                  <span className="shrink-0 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">微软 OAuth2 接码</span>
+                )}
+                {isArchived && <span className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-500"><Archive className="h-3 w-3" />已归档</span>}
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>{account.email}</span>
@@ -407,6 +411,14 @@ function Overview({ account }: { account: AccountRecord }) {
           <InfoRow icon={UsersRound} label="账户标识" value={info.accountId || '暂未获取'} mono copy />
           <InfoRow icon={Clock3} label="登录资料生成时间" value={formatDate(info.issuedAt)} />
           <InfoRow icon={CalendarClock} label="访问凭证有效期" value={formatDate(info.expiresAt)} />
+          <InfoRow icon={ShieldCheck} label="账号注册状态" value={registrationLabel(account)} />
+          <InfoRow icon={Mail} label="接码 / 登录通道" value={account.msClientId && account.msRefreshToken ? '微软 OAuth2（Graph 优先 / IMAP 降级）' : (account.loginProvider === 'thirdparty' ? '第三方服务' : '应用内协议')} />
+          {account.registeredAt && (
+            <>
+              <InfoRow icon={Clock3} label="自动注册完成时间" value={formatDate(account.registeredAt)} />
+              <InfoRow icon={Folder} label="所属分组" value={account.group || '未分组'} />
+            </>
+          )}
         </div>
         {(account.displayName || account.group || account.note || account.archivedAt) && (
           <div className="mt-5 grid grid-cols-2 gap-3 border-t border-border pt-4">
@@ -504,6 +516,9 @@ function CredentialsPanel({ account }: { account: AccountRecord }) {
     ['访问凭证', credentials.accessToken, '用于读取账户资料与创建支付链接'],
     ['登录会话', credentials.refreshCookie, '用于打开已登录账户与快速更新'],
     ['平台密钥', credentials.apiKey, '第三方服务可能提供的额外凭证'],
+    ['GPT 注册/登录密码', account.openaiPassword || '', '协议自动注册或导入时保存的 OpenAI 登录密码'],
+    ['微软 Client ID', account.msClientId || '', '微软邮箱 OAuth2 应用标识（自动接码）'],
+    ['微软 Refresh Token', account.msRefreshToken || '', '微软邮箱 OAuth2 刷新令牌（取码时自动轮换并持久化）'],
   ] as const
 
   return (
@@ -795,6 +810,8 @@ function EditAccountDialog({ account, onClose }: { account: AccountRecord; onClo
   const [password, setPassword] = useState('')
   const [mailboxPassword, setMailboxPassword] = useState('')
   const [openaiPassword, setOpenaiPassword] = useState('')
+  const [msClientId, setMsClientId] = useState('')
+  const [msRefreshToken, setMsRefreshToken] = useState('')
   const [saving, setSaving] = useState(false)
   const groups = [...new Set(accounts.map((item) => item.group?.trim()).filter(Boolean) as string[])].sort()
 
@@ -808,7 +825,7 @@ function EditAccountDialog({ account, onClose }: { account: AccountRecord; onClo
 
   const save = async () => {
     setSaving(true)
-    await updateAccountMetadata(account.id, { displayName, group, note, password, mailboxPassword, openaiPassword })
+    await updateAccountMetadata(account.id, { displayName, group, note, password, mailboxPassword, openaiPassword, msClientId, msRefreshToken })
     setSaving(false)
     toast.success('账户资料已保存到本地')
     onClose()
@@ -840,6 +857,7 @@ function EditAccountDialog({ account, onClose }: { account: AccountRecord; onClo
             <div className="space-y-4 border-t border-border bg-white p-4">
               <EditField label="主密码" icon={KeyRound} hint="兼容旧账户；留空保持不变"><input className="h-10 w-full rounded-xl border border-border bg-background px-3 text-xs outline-none focus:border-primary/40 focus:ring-4 focus:ring-primary/5" type="password" placeholder="不修改" value={password} onChange={(event) => setPassword(event.target.value)} /></EditField>
               <div className="grid grid-cols-2 gap-3"><EditField label="邮箱密码" icon={Mail} hint="用于接收登录验证码"><input className="h-10 w-full rounded-lg border border-border bg-background px-3 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" type="password" placeholder={account.mailboxPassword ? '已保存' : '未单独保存'} value={mailboxPassword} onChange={(event) => setMailboxPassword(event.target.value)} /></EditField><EditField label="GPT 密码" icon={KeyRound} hint="可选"><input className="h-10 w-full rounded-lg border border-border bg-background px-3 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" type="password" placeholder={account.openaiPassword ? '已保存' : '可以留空'} value={openaiPassword} onChange={(event) => setOpenaiPassword(event.target.value)} /></EditField></div>
+              <div className="grid grid-cols-2 gap-3"><EditField label="微软 Client ID" icon={KeyRound} hint="Outlook OAuth2"><input className="h-10 w-full rounded-lg border border-border bg-background px-3 font-mono text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" placeholder={account.msClientId || '留空不变'} value={msClientId} onChange={(event) => setMsClientId(event.target.value)} /></EditField><EditField label="微软 Refresh Token" icon={KeyRound} hint="自动接码并轮换"><input className="h-10 w-full rounded-lg border border-border bg-background px-3 font-mono text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100" type="password" placeholder={account.msRefreshToken ? '已保存（留空不变）' : '未配置'} value={msRefreshToken} onChange={(event) => setMsRefreshToken(event.target.value)} /></EditField></div>
             </div>
           </details>
         </div>
@@ -861,13 +879,13 @@ function WelcomeRow({ number, title, text }: { number: string; title: string; te
 }
 
 function ActionButton({ icon: Icon, label, onClick, loading, primary, disabled, title }: { icon: typeof UserRound; label: string; onClick: () => void; loading?: boolean; primary?: boolean; disabled?: boolean; title?: string }) {
-  return <button className={cn('flex h-10 items-center gap-2 rounded-lg border px-3.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45', primary ? 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700' : 'border-border bg-card text-slate-700 hover:border-slate-300 hover:bg-slate-50')} onClick={onClick} disabled={disabled || loading} title={title}>{loading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Icon className="h-4 w-4" />}{label}</button>
+  return <button className={cn('flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45', primary ? 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700' : 'border-border bg-card text-slate-700 hover:border-slate-300 hover:bg-slate-50')} onClick={onClick} disabled={disabled || loading} title={title}>{loading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Icon className="h-4 w-4" />}{label}</button>
 }
 
 function PlanBadge({ plan }: { plan?: string }) {
   const value = (plan || 'unknown').toLowerCase()
   const label = value === 'unknown' ? '待识别' : value.toUpperCase()
-  return <span className={cn('rounded border px-2 py-0.5 text-[10px] font-bold tracking-wide', value === 'plus' && 'border-blue-200 bg-blue-50 text-blue-700', value === 'pro' && 'border-amber-200 bg-amber-50 text-amber-700', value === 'free' && 'border-slate-200 bg-slate-50 text-slate-600', value === 'unknown' && 'border-slate-200 bg-slate-50 text-slate-500')}>{label}</span>
+  return <span className={cn('shrink-0 whitespace-nowrap rounded border px-2 py-0.5 text-[10px] font-bold tracking-wide', value === 'plus' && 'border-blue-200 bg-blue-50 text-blue-700', value === 'pro' && 'border-amber-200 bg-amber-50 text-amber-700', value === 'free' && 'border-slate-200 bg-slate-50 text-slate-600', value === 'unknown' && 'border-slate-200 bg-slate-50 text-slate-500')}>{label}</span>
 }
 
 function Metric({ icon: Icon, label, value, sub, tone = 'default' }: { icon: typeof UserRound; label: string; value: string; sub?: string; tone?: 'default' | 'primary' | 'success' | 'warning' }) {
@@ -894,8 +912,161 @@ function IconButton({ icon: Icon, title, onClick }: { icon: typeof UserRound; ti
   return <button className="grid h-8 w-8 place-items-center rounded-lg text-slate-500 hover:bg-secondary hover:text-foreground" onClick={onClick} title={title}><Icon className="h-4 w-4" /></button>
 }
 
+function registrationLabel(account: AccountRecord) {
+  if (account.registrationStatus === 'newly_registered' || account.credentials?.newlyRegistered) {
+    return '协议新注册 GPT 账号'
+  }
+  if (account.registrationStatus === 'existing') return '已有 GPT 账号（直接登录）'
+  if (account.registrationStatus === 'unregistered') return '未注册 GPT（注册流程中断）'
+  return account.credentials?.accessToken ? '已就绪（历史/Token 导入）' : '待检测'
+}
+
+function RegistrationBadge({ account }: { account: AccountRecord }) {
+  if (account.registrationStatus === 'newly_registered' || account.credentials?.newlyRegistered) {
+    return <span className="shrink-0 whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">新注册</span>
+  }
+  if (account.registrationStatus === 'existing') {
+    return <span className="shrink-0 whitespace-nowrap rounded-lg border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">已有 GPT</span>
+  }
+  if (account.registrationStatus === 'unregistered') {
+    return <span className="shrink-0 whitespace-nowrap rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700">未完成注册</span>
+  }
+  return null
+}
+
+function stageFriendly(stage?: string) {
+  const labels: Record<string, string> = {
+    starting: '初始化任务',
+    bootstrapping: '连接 OpenAI 登录页',
+    connecting_mailbox: '连接微软/邮箱并建立基线',
+    sending_otp: '触发 OpenAI 发送验证码',
+    waiting_otp: '等待邮箱验证码到达',
+    validating_otp: '校验邮箱验证码',
+    registering_account: '创建新 GPT 账号密码',
+    completing_profile: '提交新账号注册资料',
+    establishing_session: '跟随回调建立会话',
+    fetching_session: '提取 Access Token 与 Session',
+    preparing_oauth: '补全 Codex OAuth 凭证',
+  }
+  return stage ? (labels[stage] || stage) : ''
+}
+
+function diagnoseAccountError(error?: string, stage?: string): { title: string; advice: string; tone: 'amber' | 'red' } {
+  const text = error || ''
+  if (/手机号|add-phone/i.test(text)) {
+    return {
+      title: '触发 OpenAI 手机号验证门禁',
+      advice: '该出口 IP 或邮箱风险分偏高，OpenAI 要求绑定手机号（纯协议不可绕过）。建议更换干净住宅代理后重试其他邮箱。',
+      tone: 'red',
+    }
+  }
+  if (/Cloudflare|浏览器验证|人机验证|captcha|arkose/i.test(text)) {
+    return {
+      title: '触发 Cloudflare / 人机验证拦截',
+      advice: '当前代理出口短时频率过高或节点不干净。建议降低 OpenAI 登录并发、等待 1–3 分钟或切换代理节点后重试。',
+      tone: 'amber',
+    }
+  }
+  if (/Refresh Token\s*(?:已失效|无效)|client_id\s*无效/i.test(text)) {
+    return {
+      title: '微软邮箱 OAuth2 令牌失效',
+      advice: '该邮箱的 refresh_token 已被微软撤销/过期或 client_id 不匹配。请在“编辑资料”中更新微软令牌，或剔除此邮箱。',
+      tone: 'red',
+    }
+  }
+  if (/微软令牌刷新被限流|Graph\s*请求被限流|AADSTS50196|AADSTS90033/i.test(text)) {
+    return {
+      title: '微软接口临时限流',
+      advice: '邮箱令牌本身有效，仅短时触发微软节流。稍等片刻点击“更新资料”即可恢复（已启用本地令牌缓存）。',
+      tone: 'amber',
+    }
+  }
+  if (/不支持\s*OpenAI|限制注册/i.test(text)) {
+    return {
+      title: '代理地区受限或 IP 禁止注册',
+      advice: '当前出口 IP 所在地区不支持 OpenAI 或被限制新注册。请切换到美国、日本、新加坡等干净住宅节点后重试。',
+      tone: 'red',
+    }
+  }
+  if (/要求\s*GPT\s*密码|只提供邮箱密码|邮箱或密码错误/i.test(text)) {
+    return {
+      title: '该邮箱已注册且要求密码登录',
+      advice: '该账号为传统密码型 GPT 账号，请在“编辑资料”中补充 GPT 登录密码后点击“更新资料”。',
+      tone: 'amber',
+    }
+  }
+  if (/等待\s*OTP\s*超时|未能从邮箱获取验证码/i.test(text)) {
+    return {
+      title: '等待邮箱验证码超时',
+      advice: 'OpenAI 邮件可能延迟或被微软退信。请稍后点击“更新资料”重发验证码（程序已自动扫描收件箱与垃圾箱）。',
+      tone: 'amber',
+    }
+  }
+  if (/限流|429|风控/i.test(text)) {
+    return {
+      title: 'OpenAI 登录接口触发限流',
+      advice: '单节点并发过高触发 OpenAI 频控。建议在设置中降低 OpenAI 并发或配置多行代理池轮询。',
+      tone: 'amber',
+    }
+  }
+  if (/网络连接失败|代理|curl\s*\d+|超时/i.test(text)) {
+    return {
+      title: '网络或代理连接异常',
+      advice: '请前往“设置”点击“测试连接”确认本地/上游代理正常后再点击右上角“更新资料”。',
+      tone: 'amber',
+    }
+  }
+  if (/停用或封禁|deactivated|suspended/i.test(text)) {
+    return {
+      title: 'GPT 账号已被停用或封禁',
+      advice: '该邮箱对应的 OpenAI 账号已不可用，建议归档隔离，避免后续进入充值队列。',
+      tone: 'red',
+    }
+  }
+  return {
+    title: stage ? `在「${stageFriendly(stage)}」阶段中断` : '需要重新连接',
+    advice: '可查看下方原始原因，确认代理与邮箱状态后点击右上角“更新资料”重试。',
+    tone: 'amber',
+  }
+}
+
 function ErrorBanner({ account }: { account: AccountRecord }) {
-  return <div className="mb-5 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-4 text-xs text-amber-900"><div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-amber-100 text-amber-700"><AlertTriangle className="h-4 w-4" /></div><div className="min-w-0 flex-1"><p className="font-semibold">需要重新连接</p><p className="mt-1 text-amber-800">点击右上角“更新资料”重试。</p>{account.error && <details className="mt-2"><summary className="cursor-pointer text-[10px] font-medium text-amber-700">查看原因</summary><p className="mt-2 break-all rounded-lg bg-white/60 p-2 font-mono text-[10px] text-amber-800">{account.error}</p></details>}</div></div>
+  const diag = diagnoseAccountError(account.error, account.lastErrorStage)
+  const stageLabel = stageFriendly(account.lastErrorStage)
+  const isRed = diag.tone === 'red'
+  return (
+    <div className={cn(
+      'mb-5 flex items-start gap-3 rounded-xl border px-4 py-4 text-xs',
+      isRed ? 'border-red-200 bg-red-50 text-red-900' : 'border-amber-200 bg-amber-50 text-amber-900'
+    )}>
+      <div className={cn(
+        'grid h-8 w-8 shrink-0 place-items-center rounded-lg',
+        isRed ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700'
+      )}>
+        <AlertTriangle className="h-4 w-4" />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="font-semibold">{diag.title}</p>
+          {stageLabel && (
+            <span className={cn(
+              'rounded px-1.5 py-0.5 text-[10px] font-medium',
+              isRed ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-800'
+            )}>
+              阶段：{stageLabel}
+            </span>
+          )}
+        </div>
+        <p className={cn('mt-1 leading-5', isRed ? 'text-red-800' : 'text-amber-800')}>{diag.advice}</p>
+        {account.error && (
+          <details className="mt-2">
+            <summary className={cn('cursor-pointer text-[10px] font-medium', isRed ? 'text-red-700' : 'text-amber-700')}>查看原始报错详情</summary>
+            <p className={cn('mt-2 break-all rounded-lg bg-white/70 p-2 font-mono text-[10px]', isRed ? 'text-red-800' : 'text-amber-800')}>{account.error}</p>
+          </details>
+        )}
+      </div>
+    </div>
+  )
 }
 
 function ExpiredBanner() {

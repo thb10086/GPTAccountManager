@@ -26,23 +26,34 @@ AUTHORIZE_URL = f"{ACCOUNTS_BASE}/authorize"
 AUTHORIZE_CONTINUE_URL = f"{ACCOUNTS_BASE}/authorize/continue"
 # 校验密码：POST body {"password":<pw>}（username 由前序步骤存入会话）
 PASSWORD_VERIFY_URL = f"{ACCOUNTS_BASE}/password/verify"
+# 新账号注册：设置密码 POST {"username":<email>,"password":<pw>}
+USER_REGISTER_URL = f"{ACCOUNTS_BASE}/user/register"
+# 新账号资料补全：POST {"name":<name>,"birthdate":"YYYY-MM-DD"}
+CREATE_ACCOUNT_URL = f"{ACCOUNTS_BASE}/create_account"
 # 触发/重发邮箱验证码
 EMAIL_OTP_SEND_URL = f"{ACCOUNTS_BASE}/email-otp/send"  # GET
 EMAIL_OTP_RESEND_URL = f"{ACCOUNTS_BASE}/email-otp/resend"  # POST
 # 校验邮箱验证码：POST body {"code":<otp>}
 EMAIL_OTP_VALIDATE_URL = f"{ACCOUNTS_BASE}/email-otp/validate"
 
-# 登录页地址（用作 Referer）
+# 登录/注册页地址（用作 Referer）
 LOGIN_PAGE_URL = f"{AUTH_BASE}/log-in"
 LOGIN_PASSWORD_PAGE_URL = f"{AUTH_BASE}/log-in/password"
+CREATE_ACCOUNT_PAGE_URL = f"{AUTH_BASE}/create-account"
+CREATE_ACCOUNT_PASSWORD_PAGE_URL = f"{AUTH_BASE}/create-account/password"
 EMAIL_VERIFICATION_PAGE_URL = f"{AUTH_BASE}/email-verification"
+ABOUT_YOU_PAGE_URL = f"{AUTH_BASE}/about-you"
 
 # ── GET authorize 跟随重定向后的落地页判定（URL 路径片段）──────────
 # 免密账户：authorize(含 login_hint) 会直接发码并落到 /email-verification；
-# 密码主账户：落到 /log-in/password（不会发邮箱验证码）；错误/风控落到 /error。
-# 据此可在发码后立即判定「是否真的触发了验证码邮件」，避免白等 90s 超时。
+# 密码主账户：落到 /log-in/password（不会发邮箱验证码）；
+# 未注册账户：可能落到 /create-account/password、/create-account、/about-you 或 /email-verification；
+# 错误/风控落到 /error。
 LANDING_EMAIL_VERIFICATION = "/email-verification"
 LANDING_PASSWORD = "/log-in/password"
+LANDING_CREATE_ACCOUNT_PASSWORD = "/create-account/password"
+LANDING_CREATE_ACCOUNT = "/create-account"
+LANDING_ABOUT_YOU = "/about-you"
 LANDING_LOGIN = "/log-in"
 LANDING_ERROR = "/error"
 
@@ -54,6 +65,9 @@ SCREEN_HINT_LOGIN = "login_or_signup"
 # ── 服务端返回的 page.type 枚举 ─────────────────────────────
 PAGE_EMAIL_OTP = "email_otp_verification"
 PAGE_LOGIN_PASSWORD = "login_password"
+PAGE_CREATE_ACCOUNT_PASSWORD = "create_account_password"
+PAGE_ABOUT_YOU = "about_you"
+PAGE_ADD_PHONE = "add_phone"
 
 # ── NextAuth 会话 Cookie 名（即 refreshCookie）──────────────
 SESSION_COOKIE_NAME = "__Secure-next-auth.session-token"
@@ -62,12 +76,12 @@ SESSION_COOKIE_NAMES = (
     "__Secure-authjs.session-token",
 )
 
-# ── curl_cffi 指纹目标（可按需调整为更新的 Chrome 版本）──────
-IMPERSONATE = "chrome124"
+# ── curl_cffi 指纹目标（保持与当前 Chrome 主流版本对齐，避免 auth.openai.com 拒旧指纹）──
+IMPERSONATE = "chrome136"
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 )
 
 # ── OTP 邮件识别提示 ─────────────────────────────────────────

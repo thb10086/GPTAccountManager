@@ -132,12 +132,12 @@ export function AccountPanel() {
         group: groupFilter,
       })
       if (!canceled && result.success && result.data) setDatabaseList(result.data)
-    }, batchRefresh.running ? 250 : deferredQuery ? 120 : 0)
+    }, batchRefresh.running || importProgress.running ? 450 : deferredQuery ? 120 : 0)
     return () => {
       canceled = true
       window.clearTimeout(timer)
     }
-  }, [accounts, batchRefresh.running, deferredQuery, filter, groupFilter, page])
+  }, [accounts, batchRefresh.running, deferredQuery, filter, groupFilter, importProgress.running, page])
 
   useEffect(() => {
     if (pagedAccounts.some((account) => account.id === selectedAccountId)) return
@@ -542,13 +542,15 @@ export function AccountPanel() {
             </label>
               {visibleCount > visibleSelectableIds.length && <button className="font-semibold text-blue-700 hover:text-blue-800 disabled:text-slate-300" disabled={loadingFilteredIds} onClick={() => void selectAllFiltered()}>{loadingFilteredIds ? '正在读取…' : `全选当前结果 ${visibleCount}`}</button>}
             </div>
-            <div className="mt-2 flex flex-wrap items-center justify-end gap-x-3 gap-y-2 border-t border-slate-100 pt-2">
-              <button className="flex items-center gap-1 font-semibold text-slate-600 hover:text-slate-900 disabled:text-slate-300" disabled={!selectedIds.size || batchRefresh.running} onClick={() => setShowGroupDialog(true)}><FolderInput className="h-3.5 w-3.5" />移动分组</button>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2">
+              <button className="flex items-center gap-1 whitespace-nowrap font-semibold text-slate-600 hover:text-slate-900 disabled:text-slate-300" disabled={!selectedIds.size || batchRefresh.running} onClick={() => setShowGroupDialog(true)}><FolderInput className="h-3.5 w-3.5" />移动分组</button>
+              <div className="flex items-center gap-3">
               {filter === 'archived' ? (
-                <><button className="flex items-center gap-1.5 font-semibold text-blue-700 transition hover:text-blue-800 disabled:text-slate-300" disabled={!selectedIds.size || deleting} onClick={() => void restoreSelected()}><ArchiveRestore className="h-3.5 w-3.5" />恢复选中</button><button className="flex items-center gap-1.5 font-semibold text-red-600 transition hover:text-red-700 disabled:cursor-not-allowed disabled:text-slate-300" disabled={!selectedIds.size || deleting} onClick={() => setPendingBatchDeleteIds([...selectedIds])}><Trash2 className="h-3.5 w-3.5" />删除选中</button></>
+                <><button className="flex items-center gap-1.5 whitespace-nowrap font-semibold text-blue-700 transition hover:text-blue-800 disabled:text-slate-300" disabled={!selectedIds.size || deleting} onClick={() => void restoreSelected()}><ArchiveRestore className="h-3.5 w-3.5" />恢复选中</button><button className="flex items-center gap-1.5 whitespace-nowrap font-semibold text-red-600 transition hover:text-red-700 disabled:cursor-not-allowed disabled:text-slate-300" disabled={!selectedIds.size || deleting} onClick={() => setPendingBatchDeleteIds([...selectedIds])}><Trash2 className="h-3.5 w-3.5" />删除选中</button></>
               ) : (
-                <><button className="flex items-center gap-1.5 font-semibold text-amber-700 transition hover:text-amber-800 disabled:cursor-not-allowed disabled:text-slate-300" disabled={!selectedIds.size || batchRefresh.running || archivingBatch} onClick={() => setShowBatchArchive(true)}><Archive className="h-3.5 w-3.5" />归档选中</button><button className="flex items-center gap-1.5 font-semibold text-blue-700 transition hover:text-blue-800 disabled:cursor-not-allowed disabled:text-slate-300" disabled={!selectedIds.size || batchRefresh.running || archivingBatch} onClick={() => setPendingRefreshIds([...selectedIds])}><RefreshCw className="h-3.5 w-3.5" />刷新凭证</button></>
+                <><button className="flex items-center gap-1.5 whitespace-nowrap font-semibold text-amber-700 transition hover:text-amber-800 disabled:cursor-not-allowed disabled:text-slate-300" disabled={!selectedIds.size || batchRefresh.running || archivingBatch} onClick={() => setShowBatchArchive(true)}><Archive className="h-3.5 w-3.5" />归档选中</button><button className="flex items-center gap-1.5 whitespace-nowrap font-semibold text-blue-700 transition hover:text-blue-800 disabled:cursor-not-allowed disabled:text-slate-300" disabled={!selectedIds.size || batchRefresh.running || archivingBatch} onClick={() => setPendingRefreshIds([...selectedIds])}><RefreshCw className="h-3.5 w-3.5" />刷新凭证</button></>
               )}
+              </div>
             </div>
           </div>
         )}
@@ -575,20 +577,33 @@ export function AccountPanel() {
       <div className="flex-1 overflow-y-auto px-3 pb-4">
         {pagedAccounts.length ? (
           <div className="space-y-1.5">
-            {pagedAccounts.map((account) => (
+            {pagedAccounts.map((account) => {
+              const hasCodexToken = Boolean(account.credentials?.oauthAccessToken)
+              const hasResetCredits = hasCodexToken && (account.codexUsage?.resetCredits?.availableCount ?? 0) > 0
+              const titleRightPad = hasResetCredits ? 'pr-[126px]' : hasCodexToken ? 'pr-[94px]' : 'pr-[64px]'
+              const hasBadges = Boolean(
+                account.accountInfo?.planType
+                || account.registrationStatus === 'newly_registered'
+                || account.credentials?.newlyRegistered
+                || account.registrationStatus === 'existing'
+                || account.registrationStatus === 'unregistered'
+                || (account.msClientId && account.msRefreshToken)
+                || (account.credentials?.oauthRefreshToken && !account.credentials.accessToken)
+              )
+              return (
               <div
                 key={account.id}
                 className={cn(
-                  'group relative flex w-full items-start gap-3 rounded-xl border py-3 pl-3 pr-[122px] text-left transition-[border-color,background-color,box-shadow] duration-150',
+                  'group relative flex w-full items-start gap-2.5 rounded-xl border px-3 py-3 text-left transition-[border-color,background-color,box-shadow] duration-150',
                   selectedAccountId === account.id
-                    ? 'border-blue-200 bg-blue-50 shadow-sm'
+                    ? 'border-blue-200 bg-blue-50/90 shadow-sm'
                     : selectedIds.has(account.id)
                       ? 'border-blue-300 bg-blue-50/60 shadow-[0_1px_3px_rgba(37,99,235,0.08)]'
                       : 'border-transparent hover:border-slate-200 hover:bg-white'
                 )}
               >
                 <input
-                  className="mt-2 h-3.5 w-3.5 shrink-0 accent-slate-700"
+                  className="mt-2.5 h-3.5 w-3.5 shrink-0 accent-slate-700"
                   type="checkbox"
                   aria-label={`选择账户 ${account.email}`}
                   checked={selectedIds.has(account.id)}
@@ -596,28 +611,46 @@ export function AccountPanel() {
                   onClick={(event) => event.stopPropagation()}
                   onChange={() => toggleSelection(account.id)}
                 />
-                <button className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/30" onClick={() => selectAccount(account.id)}>
+                <button className="flex min-w-0 flex-1 items-start gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/30" onClick={() => selectAccount(account.id)}>
                   <AccountAvatar account={account} />
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <p className="truncate text-xs font-semibold text-foreground">{account.displayName || account.email}</p>
-                      {account.accountInfo?.planType && (
-                        <span className={cn('rounded px-1.5 py-0.5 text-[8px] font-semibold uppercase', ['plus', 'pro'].includes(account.accountInfo.planType.toLowerCase()) ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-500')}>
-                          {account.accountInfo.planType}
-                        </span>
-                      )}
-                      {account.credentials?.oauthRefreshToken && !account.credentials.accessToken && (
-                        <span className="rounded bg-violet-100 px-1.5 py-0.5 text-[8px] font-semibold uppercase text-violet-700" title="已通过 Codex OAuth Refresh Token 导入">RT</span>
-                      )}
+                    <div className={cn('min-w-0', titleRightPad)}>
+                      <p className="truncate text-[12px] font-semibold leading-5 text-slate-900" title={account.displayName || account.email}>
+                        {account.displayName || account.email}
+                      </p>
                     </div>
-                    <div className="mt-1 flex items-center gap-1.5 text-[10px] text-muted-foreground">
+                    {hasBadges && (
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        {account.accountInfo?.planType && (
+                          <span className={cn('shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase leading-none', ['plus', 'pro'].includes(account.accountInfo.planType.toLowerCase()) ? 'bg-blue-100 text-blue-700' : 'bg-slate-200/70 text-slate-600')}>
+                            {account.accountInfo.planType}
+                          </span>
+                        )}
+                        {(account.registrationStatus === 'newly_registered' || account.credentials?.newlyRegistered) && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-emerald-700" title="本次由协议自动完成 GPT 新账号注册">新注册</span>
+                        )}
+                        {account.registrationStatus === 'existing' && !account.credentials?.newlyRegistered && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-sky-700" title="导入时该邮箱已存在 GPT 账号，已直接登录">已有GPT</span>
+                        )}
+                        {account.registrationStatus === 'unregistered' && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700" title="检测到未注册 GPT，但注册中途被中断，可查看详情后重试">未完成注册</span>
+                        )}
+                        {account.msClientId && account.msRefreshToken && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-indigo-700 ring-1 ring-indigo-200/70" title="微软 OAuth2 自动接码（Graph / IMAP XOAUTH2）">微软</span>
+                        )}
+                        {account.credentials?.oauthRefreshToken && !account.credentials.accessToken && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-violet-100 px-1.5 py-0.5 text-[9px] font-semibold uppercase leading-none text-violet-700" title="已通过 Codex OAuth Refresh Token 导入">RT</span>
+                        )}
+                      </div>
+                    )}
+                    <div className="mt-1.5 flex items-center gap-1.5 whitespace-nowrap text-[10px] text-muted-foreground">
                       <StatusDot status={account.status} />
                       <span>{statusLabel(account.status)}</span>
                       <span>·</span>
                       <span>{formatRelativeTime(account.updatedAt)}</span>
                     </div>
                     {(account.displayName || account.group) && (
-                      <p className="mt-1 truncate text-[10px] text-muted-foreground/80">
+                      <p className="mt-1 truncate text-[10px] text-muted-foreground/80" title={account.email}>
                         {account.group ? `${account.group} · ` : ''}{account.email}
                       </p>
                     )}
@@ -627,51 +660,54 @@ export function AccountPanel() {
                     )}
                   </div>
                 </button>
-                {account.credentials?.oauthAccessToken && (
+                <div className="absolute right-2.5 top-2.5 flex items-center gap-1">
+                  {hasResetCredits && (
+                    <button
+                      className="grid h-7 w-7 place-items-center rounded-lg bg-white/95 text-amber-600 opacity-85 shadow-sm ring-1 ring-amber-200 transition hover:bg-amber-50 hover:opacity-100 focus:opacity-100 disabled:cursor-not-allowed disabled:opacity-45"
+                      onClick={() => void handleResetConsume(account)}
+                      title={`使用 1 次重置（剩余 ${account.codexUsage?.resetCredits?.availableCount} 次）`}
+                      aria-label={`使用 ${account.email} 的 1 次 Codex 重置`}
+                      disabled={resetConsumingIds.has(account.id) || account.status === 'importing'}
+                    >
+                      {resetConsumingIds.has(account.id) ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                    </button>
+                  )}
+                  {hasCodexToken && (
+                    <button
+                      className="grid h-7 w-7 place-items-center rounded-lg bg-white/95 text-slate-500 opacity-75 shadow-sm ring-1 ring-slate-200 transition hover:bg-blue-50 hover:text-blue-700 hover:opacity-100 focus:opacity-100 disabled:cursor-not-allowed disabled:opacity-45"
+                      onClick={() => void handleUsageRefresh(account)}
+                      title="刷新 Codex 5 小时 / 7 天额度"
+                      aria-label={`刷新 ${account.email} 的 Codex 额度`}
+                      disabled={usageRefreshingIds.has(account.id) || account.status === 'importing'}
+                    >
+                      {usageRefreshingIds.has(account.id) ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                    </button>
+                  )}
                   <button
-                    className="absolute right-[84px] top-2.5 grid h-8 w-8 place-items-center rounded-lg bg-white text-slate-500 opacity-70 shadow-sm ring-1 ring-slate-200 transition hover:bg-blue-50 hover:text-blue-700 hover:opacity-100 focus:opacity-100 disabled:cursor-not-allowed disabled:opacity-45"
-                    onClick={() => void handleUsageRefresh(account)}
-                    title="刷新 Codex 5 小时 / 7 天额度"
-                    aria-label={`刷新 ${account.email} 的 Codex 额度`}
-                    disabled={usageRefreshingIds.has(account.id) || account.status === 'importing'}
+                    className="grid h-7 w-7 place-items-center rounded-lg bg-white/95 text-slate-500 opacity-75 shadow-sm ring-1 ring-slate-200 transition hover:bg-blue-50 hover:text-blue-700 hover:opacity-100 focus:opacity-100 disabled:cursor-not-allowed disabled:opacity-45"
+                    onClick={() => void handleArchiveToggle(account)}
+                    title={account.status === 'archived' ? '恢复账户' : '归档账户'}
+                    aria-label={account.status === 'archived' ? '恢复账户' : '归档账户'}
+                    disabled={account.status === 'importing' || archiveActionId === account.id}
                   >
-                    {usageRefreshingIds.has(account.id) ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                    {archiveActionId === account.id
+                      ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                      : account.status === 'archived'
+                        ? <ArchiveRestore className="h-3.5 w-3.5" />
+                        : <Archive className="h-3.5 w-3.5" />}
                   </button>
-                )}
-                {account.credentials?.oauthAccessToken && (account.codexUsage?.resetCredits?.availableCount ?? 0) > 0 && (
                   <button
-                    className="absolute right-[124px] top-2.5 grid h-8 w-8 place-items-center rounded-lg bg-white text-amber-600 opacity-80 shadow-sm ring-1 ring-amber-200 transition hover:bg-amber-50 hover:opacity-100 focus:opacity-100 disabled:cursor-not-allowed disabled:opacity-45"
-                    onClick={() => void handleResetConsume(account)}
-                    title={`使用 1 次重置（剩余 ${account.codexUsage?.resetCredits?.availableCount} 次）`}
-                    aria-label={`使用 ${account.email} 的 1 次 Codex 重置`}
-                    disabled={resetConsumingIds.has(account.id) || account.status === 'importing'}
+                    className="grid h-7 w-7 place-items-center rounded-lg bg-white/95 text-slate-500 opacity-75 shadow-sm ring-1 ring-slate-200 transition hover:bg-red-50 hover:text-red-600 hover:opacity-100 focus:opacity-100"
+                    onClick={() => void handleDelete(account)}
+                    title={account.status === 'archived' ? '永久删除归档账户' : '删除账户'}
+                    aria-label={account.status === 'archived' ? `永久删除归档账户 ${account.email}` : `删除账户 ${account.email}`}
                   >
-                    {resetConsumingIds.has(account.id) ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
-                )}
-                <button
-                  className="absolute right-11 top-2.5 grid h-8 w-8 place-items-center rounded-lg bg-white text-slate-500 opacity-70 shadow-sm ring-1 ring-slate-200 transition hover:bg-blue-50 hover:text-blue-700 hover:opacity-100 focus:opacity-100 disabled:cursor-not-allowed disabled:opacity-45"
-                  onClick={() => void handleArchiveToggle(account)}
-                  title={account.status === 'archived' ? '恢复账户' : '归档账户'}
-                  aria-label={account.status === 'archived' ? '恢复账户' : '归档账户'}
-                  disabled={account.status === 'importing' || archiveActionId === account.id}
-                >
-                  {archiveActionId === account.id
-                    ? <LoaderCircle className="h-4 w-4 animate-spin" />
-                    : account.status === 'archived'
-                      ? <ArchiveRestore className="h-4 w-4" />
-                      : <Archive className="h-4 w-4" />}
-                </button>
-                <button
-                  className="absolute right-2 top-2.5 grid h-8 w-8 place-items-center rounded-lg bg-white text-slate-500 opacity-70 shadow-sm ring-1 ring-slate-200 transition hover:bg-red-50 hover:text-red-600 hover:opacity-100 focus:opacity-100"
-                  onClick={() => void handleDelete(account)}
-                  title={account.status === 'archived' ? '永久删除归档账户' : '删除账户'}
-                  aria-label={account.status === 'archived' ? `永久删除归档账户 ${account.email}` : `删除账户 ${account.email}`}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+                </div>
               </div>
-            ))}
+              )
+            })}
           </div>
         ) : (
           <EmptyList
@@ -991,6 +1027,7 @@ function ImportDialog({ onClose }: { onClose: () => void }) {
   const existingGroups = [...new Set(accounts.map((account) => account.group?.trim()).filter(Boolean) as string[])].sort()
   const importPreview = useMemo(() => mode === 'account' ? summarizeImportInputPreview(deferredRaw) : mode === 'rt' ? summarizeCodexRtInputPreview(deferredRaw) : summarizeTokenImport(deferredRaw), [mode, deferredRaw])
   const validCount = importPreview.valid
+  const msOAuthCount = 'msOAuth' in importPreview && typeof importPreview.msOAuth === 'number' ? importPreview.msOAuth : 0
   const accountTaskItems = progress.accountItems || []
   const accountTaskCounts = useMemo(() => accountTaskItems.reduce((counts, item) => {
     if (item.status === 'queued') counts.queued += 1
@@ -1081,7 +1118,7 @@ function ImportDialog({ onClose }: { onClose: () => void }) {
             <button className={cn('h-9 rounded-lg text-xs font-semibold transition', mode === 'token' ? 'bg-white text-slate-900 shadow-sm' : 'text-muted-foreground')} disabled={progress.running} onClick={() => { setMode('token'); setRaw(''); setFileName('') }}>Token 导入</button>
           </div>
           {!progress.running && <><div className="rounded-lg border border-blue-100 bg-blue-50/70 px-4 py-3 text-xs leading-5 text-blue-800">
-            {mode === 'account' ? <><span className="font-semibold">每行一个账户：</span><code className="rounded bg-white/80 px-1 py-0.5">邮箱----邮箱密码</code>，如果 GPT 密码不同，可继续添加第三段。当前使用<span className="font-semibold">{importSettings.loginMethod === 'local' ? '应用内登录' : '第三方登录'}</span>。</> : mode === 'rt' ? <><span className="font-semibold">每行一个 Codex RT：</span><code className="rounded bg-white/80 px-1 py-0.5">邮箱----邮箱密码----GPT密码----codex_rt</code>。也兼容附件中的 5 段/扩展字段格式，只读取 RT，直接刷新 OAuth 凭证，不触发邮箱验证码登录。</> : <><span className="font-semibold">自动识别 Token：</span>Access Token 直接读取资料；Web Session Token 会先换取 Access Token。无需填写邮箱，验证成功后自动获取。</>} 最多同时处理 {importSettings.concurrency} 个任务，网络波动时自动重试 {importSettings.retryCount} 次。
+            {mode === 'account' ? <><span className="font-semibold">每行一个账户：</span><code className="rounded bg-white/80 px-1 py-0.5">邮箱----邮箱密码</code>，或微软邮箱四段式 <code className="rounded bg-white/80 px-1 py-0.5">邮箱----密码----client_id----refresh_token</code>（自动通过微软 OAuth2 接码，未注册 GPT 的账号会自动完成注册）。当前使用<span className="font-semibold">{importSettings.loginMethod === 'local' ? '应用内登录' : '第三方登录'}</span>。</> : mode === 'rt' ? <><span className="font-semibold">每行一个 Codex RT：</span><code className="rounded bg-white/80 px-1 py-0.5">邮箱----邮箱密码----GPT密码----codex_rt</code>。也兼容附件中的 5 段/扩展字段格式，只读取 RT，直接刷新 OAuth 凭证，不触发邮箱验证码登录。</> : <><span className="font-semibold">自动识别 Token：</span>Access Token 直接读取资料；Web Session Token 会先换取 Access Token。无需填写邮箱，验证成功后自动获取。</>} 最多同时处理 {importSettings.concurrency} 个任务，网络波动时自动重试 {importSettings.retryCount} 次。
           </div>
           <div>
             <label className="mb-2 block text-xs font-semibold text-slate-700">导入到分组 <span className="font-normal text-muted-foreground">（可选）</span></label>
@@ -1120,7 +1157,7 @@ function ImportDialog({ onClose }: { onClose: () => void }) {
           </label>}
           <textarea
             className="h-52 w-full resize-none rounded-xl border border-border bg-background p-4 font-mono text-xs leading-6 outline-none transition placeholder:font-sans placeholder:text-muted-foreground/60 focus:border-primary/40 focus:ring-4 focus:ring-primary/5"
-            placeholder={mode === 'account' ? 'alice@example.com----邮箱密码\nbob@example.com----邮箱密码----GPT密码' : mode === 'rt' ? 'alice@example.com----邮箱密码----GPT密码----rt.1....\n也可粘贴附件中的完整导出行' : '每行粘贴一个 Access Token 或 Web Session Token'}
+            placeholder={mode === 'account' ? 'alice@example.com----邮箱密码\nbob@example.com----GPT密码----邮箱密码\ncarol@outlook.com----邮箱密码----client_id----refresh_token' : mode === 'rt' ? 'alice@example.com----邮箱密码----GPT密码----rt.1....\n也可粘贴附件中的完整导出行' : '每行粘贴一个 Access Token 或 Web Session Token'}
             value={raw}
             onChange={(event) => setRaw(event.target.value)}
             disabled={progress.running}
@@ -1182,6 +1219,7 @@ function ImportDialog({ onClose }: { onClose: () => void }) {
         <div className="flex shrink-0 items-center justify-between border-t border-border bg-secondary/40 px-6 py-4">
           <div className="text-xs text-muted-foreground">
             已识别 <span className="font-semibold text-foreground">{validCount}</span> 个有效{mode === 'account' ? '账户' : ' Token'}
+            {mode === 'account' && msOAuthCount > 0 && <span className="ml-2 text-blue-700">微软 OAuth2 {msOAuthCount}</span>}
             {importPreview.duplicates > 0 && <span className="ml-2 text-amber-700">重复 {importPreview.duplicates}</span>}
             {importPreview.invalid > 0 && <span className="ml-2 text-red-600">格式错误 {importPreview.invalid}</span>}
           </div>
@@ -1247,6 +1285,8 @@ function accountImportStageLabel(item: AccountImportProgressItem) {
     retry_wait: '等待重试',
     bootstrapping: '连接 OpenAI',
     connecting_mailbox: '连接邮箱',
+    registering_account: '注册 GPT 账号',
+    completing_profile: '填写注册资料',
     sending_otp: '发送验证码',
     waiting_otp: '等待邮件',
     validating_otp: '验证验证码',
@@ -1284,6 +1324,7 @@ function formatTaskDuration(milliseconds: number) {
 
 function summarizeImportInput(raw: string) {
   const emails = new Set<string>()
+  const msOAuthEmails = new Set<string>()
   let invalid = 0
   let duplicates = 0
   for (const original of raw.split(/\r?\n/)) {
@@ -1295,8 +1336,9 @@ function summarizeImportInput(raw: string) {
     }
     if (emails.has(parsed.email)) duplicates += 1
     emails.add(parsed.email)
+    if (parsed.msClientId && parsed.msRefreshToken) msOAuthEmails.add(parsed.email)
   }
-  return { valid: emails.size, invalid, duplicates }
+  return { valid: emails.size, invalid, duplicates, msOAuth: msOAuthEmails.size }
 }
 
 function summarizeImportInputPreview(raw: string) {
@@ -1308,7 +1350,7 @@ function summarizeImportInputPreview(raw: string) {
   for (let index = 0; index < raw.length; index += 1) {
     if (raw.charCodeAt(index) === 10) lines += 1
   }
-  return { valid: lines, invalid: 0, duplicates: 0 }
+  return { valid: lines, invalid: 0, duplicates: 0, msOAuth: 0 }
 }
 
 function summarizeCodexRtInputPreview(raw: string) {

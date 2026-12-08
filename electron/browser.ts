@@ -13,7 +13,15 @@ function partitionFor(profileId: string) {
 }
 
 export function createBrowserProfile(profileId: string): Session {
-  return session.fromPartition(partitionFor(profileId))
+  const profileSession = session.fromPartition(partitionFor(profileId))
+  // 移除 Electron/应用名标识，以标准 Chrome UA 访问 chatgpt.com，降低内置浏览器额外风控概率
+  const cleanUa = profileSession
+    .getUserAgent()
+    .replace(/\s+Electron\/\S+/gi, '')
+    .replace(/\s+gpt-account-manager\/\S+/gi, '')
+    .trim()
+  if (cleanUa) profileSession.setUserAgent(cleanUa)
+  return profileSession
 }
 
 export async function openChatGPTWindow(

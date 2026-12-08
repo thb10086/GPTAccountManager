@@ -113,7 +113,7 @@ class LoginJobManager:
         requested_mailbox = request.mailbox_concurrency or request.concurrency
         mailbox_concurrency = min(24, max(1, requested_mailbox or self.default_concurrency))
         openai_concurrency = min(
-            3,
+            12,
             max(1, request.openai_concurrency or min(3, mailbox_concurrency)),
         )
         now_wall = _utc_now()

@@ -32,11 +32,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   fetchAccountSnapshot: (email: string, password: string, taskId?: string, extra?: unknown) =>
     ipcRenderer.invoke('account:fetchSnapshot', email, password, taskId, extra),
   fetchAccountSnapshots: (
-    accounts: Array<{ email: string; password: string; mailboxPassword?: string; openaiPassword?: string; totpSecret?: string }>,
+    accounts: Array<{ email: string; password: string; mailboxPassword?: string; openaiPassword?: string; totpSecret?: string; msClientId?: string; msRefreshToken?: string }>,
     options: { taskId: string; infoConcurrency: number; provider?: unknown }
   ) => ipcRenderer.invoke('accounts:fetchSnapshots', accounts, options),
   startAccountFetchJob: (
-    accounts: Array<{ email: string; password: string; mailboxPassword?: string; openaiPassword?: string; totpSecret?: string; includeOAuth?: boolean }>,
+    accounts: Array<{ email: string; password: string; mailboxPassword?: string; openaiPassword?: string; totpSecret?: string; msClientId?: string; msRefreshToken?: string; includeOAuth?: boolean }>,
     options: { taskId: string; infoConcurrency: number; provider?: unknown; includeOAuth?: boolean }
   ) => ipcRenderer.invoke('accounts:startFetchJob', accounts, options),
   pollAccountFetchJob: (

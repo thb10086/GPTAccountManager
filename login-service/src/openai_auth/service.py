@@ -73,7 +73,7 @@ class OpenAiAuthService:
         self.otp_service = otp_service or EmailOtpService(self.settings)
         self._tasks: dict[str, threading.Event] = {}
         self._tasks_lock = threading.Lock()
-        self._openai_gate = threading.Semaphore(3)
+        self._openai_gate = threading.Semaphore(12)
         # Optional Codex OAuth enrichment has a separate, conservative gate.
         # It is deliberately independent from bootstrap/OTP concurrency: a
         # slow consent/phone page must not consume the OpenAI login slots, and
@@ -142,6 +142,14 @@ class OpenAiAuthService:
         if cancel_event and cancel_event.is_set():
             report_stage("canceled", "任务已取消")
             return self._canceled_result(request.email, start)
+        otp_state: dict[str, Optional[str]] = {"ms_refresh_token": None}
+        last_stage: dict[str, str] = {"stage": "starting"}
+
+        def tracked_stage(stage: str, detail: str = "") -> None:
+            if stage:
+                last_stage["stage"] = stage
+            report_stage(stage, detail)
+
         try:
             proxy = request.proxy or self.settings.proxy or None
             with AuthHttpClient(proxy=proxy, timeout=self.settings.mailcom_timeout) as client:
@@ -149,16 +157,27 @@ class OpenAiAuthService:
                     client=client,
                     email=request.email,
                     password=request.password,
-                    otp_provider=self._make_otp_provider(request, cancel_event),
+                    otp_provider=self._make_otp_provider(request, cancel_event, otp_state),
                     should_cancel=cancel_event.is_set if cancel_event else None,
                     include_oauth=request.include_oauth,
-                    stage_reporter=report_stage,
+                    stage_reporter=tracked_stage,
                     openai_gate=openai_gate or self._openai_gate,
                     oauth_gate=self._oauth_gate,
+                    mailbox_password=request.email_password or "",
+                    auto_register=request.auto_register,
                 )
                 outcome = flow.login()
+            rotated_rt = otp_state.get("ms_refresh_token") or ""
+            reg_pwd = outcome.registered_password or (
+                outcome.credentials.registered_password if outcome.credentials is not None else ""
+            )
+            if outcome.credentials is not None and rotated_rt:
+                outcome.credentials.ms_refresh_token = rotated_rt
             if outcome.status == LoginStatus.SUCCESS:
-                report_stage("completed", "登录完成")
+                report_stage(
+                    "completed",
+                    "新账号注册并登录完成" if (outcome.credentials and outcome.credentials.newly_registered) else "登录完成",
+                )
             elif outcome.status == LoginStatus.CANCELED:
                 report_stage("canceled", outcome.error or "任务已取消")
             else:
@@ -169,6 +188,10 @@ class OpenAiAuthService:
                 success=outcome.status == LoginStatus.SUCCESS,
                 credentials=outcome.credentials,
                 otp_code=outcome.otp_code,
+                registration_status=outcome.registration_status,  # type: ignore[arg-type]
+                failed_stage="" if outcome.status == LoginStatus.SUCCESS else (outcome.failed_stage or last_stage["stage"]),
+                ms_refresh_token=rotated_rt,
+                registered_password=reg_pwd,
                 error=outcome.error,
                 elapsed_ms=self._elapsed_ms(start),
             )
@@ -178,6 +201,8 @@ class OpenAiAuthService:
                 email=request.email,
                 status=LoginStatus.ERROR,
                 success=False,
+                failed_stage=last_stage["stage"],
+                ms_refresh_token=otp_state.get("ms_refresh_token") or "",
                 error=str(exc),
                 elapsed_ms=self._elapsed_ms(start),
             )
@@ -187,6 +212,8 @@ class OpenAiAuthService:
                 email=request.email,
                 status=LoginStatus.ERROR,
                 success=False,
+                failed_stage=last_stage["stage"],
+                ms_refresh_token=otp_state.get("ms_refresh_token") or "",
                 error=f"登录异常：{exc}",
                 elapsed_ms=self._elapsed_ms(start),
             )
@@ -240,6 +267,7 @@ class OpenAiAuthService:
         self,
         request: LoginRequest,
         cancel_event: Optional[threading.Event] = None,
+        otp_state: Optional[dict[str, Optional[str]]] = None,
     ) -> Optional[OtpProvider]:
         if self.otp_service is None:
             return None
@@ -254,6 +282,8 @@ class OpenAiAuthService:
                 imap_port=request.imap_port,
                 use_ssl=request.imap_use_ssl,
                 totp_secret=request.totp_secret,
+                ms_client_id=request.ms_client_id,
+                ms_refresh_token=request.ms_refresh_token,
                 # 与 OpenAI 登录使用同一代理，避免读信走直连造成不一致/失败
                 proxy=request.proxy,
             )
@@ -270,6 +300,8 @@ class OpenAiAuthService:
                 trigger=trigger,
                 should_cancel=cancel_event.is_set if cancel_event else None,
             )
+            if otp_state is not None and result.ms_refresh_token:
+                otp_state["ms_refresh_token"] = result.ms_refresh_token
             if result.code:
                 return result.code
 
@@ -279,11 +311,15 @@ class OpenAiAuthService:
             error = result.error or "未能从邮箱获取验证码（超时或未识别）"
             if "取消" in error:
                 status = LoginStatus.CANCELED
-            elif "Cloudflare" in error or "人机验证" in error:
+            elif "手机号" in error or "人机验证" in error or "captcha" in error.lower():
+                status = LoginStatus.CAPTCHA_REQUIRED
+            elif "Cloudflare" in error or "浏览器验证" in error:
                 # trigger() 在邮箱基线建立后执行；这里的异常来自 OpenAI 发码请求，
                 # 并不是邮箱连接/轮询失败。保留独立状态，避免 UI 误导为“取码异常”。
                 status = LoginStatus.CLOUDFLARE_BLOCKED
-            elif "连接 OpenAI 失败" in error or "代理配置" in error:
+            elif "被限流" in error or "HTTP 429" in error or "风控" in error:
+                status = LoginStatus.RATE_LIMITED
+            elif "连接 OpenAI 失败" in error or "代理配置" in error or "不支持 OpenAI" in error or "限制注册" in error:
                 status = LoginStatus.ERROR
             else:
                 status = LoginStatus.OTP_FAILED
@@ -293,8 +329,8 @@ class OpenAiAuthService:
 
     def create_openai_gate(self, requested_limit: Optional[int] = None):
         """Observe both per-request and process-wide OpenAI network limits."""
-        limit = min(3, max(1, requested_limit or 3))
-        if limit >= 3:
+        limit = min(12, max(1, requested_limit or 3))
+        if limit >= 12:
             return self._openai_gate
         return _CombinedSemaphore(threading.Semaphore(limit), self._openai_gate)
 

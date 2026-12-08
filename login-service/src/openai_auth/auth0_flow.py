@@ -23,7 +23,10 @@ from __future__ import annotations
 import logging
 import base64
 import json
+import random
 import re
+import secrets
+import string
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -33,19 +36,29 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from .auth_client import AuthHttpClient, parse_jwt_payload
 from .constants import (
+    ABOUT_YOU_PAGE_URL,
     AUTH_BASE,
     AUTHORIZE_CONTINUE_URL,
+    CREATE_ACCOUNT_PAGE_URL,
+    CREATE_ACCOUNT_PASSWORD_PAGE_URL,
+    CREATE_ACCOUNT_URL,
     EMAIL_OTP_RESEND_URL,
     EMAIL_OTP_SEND_URL,
     CSRF_URL,
     EMAIL_OTP_VALIDATE_URL,
     EMAIL_VERIFICATION_PAGE_URL,
+    LANDING_ABOUT_YOU,
+    LANDING_CREATE_ACCOUNT,
+    LANDING_CREATE_ACCOUNT_PASSWORD,
     LANDING_EMAIL_VERIFICATION,
     LANDING_ERROR,
     LANDING_LOGIN,
     LANDING_PASSWORD,
     LOGIN_PAGE_URL,
     LOGIN_PASSWORD_PAGE_URL,
+    PAGE_ABOUT_YOU,
+    PAGE_ADD_PHONE,
+    PAGE_CREATE_ACCOUNT_PASSWORD,
     PAGE_EMAIL_OTP,
     PAGE_LOGIN_PASSWORD,
     PASSWORD_VERIFY_URL,
@@ -54,6 +67,7 @@ from .constants import (
     SESSION_COOKIE_NAMES,
     SESSION_URL,
     SIGNIN_URL,
+    USER_REGISTER_URL,
 )
 from .models import LoginCredentials, LoginStatus
 from .pkce import generate_pkce, generate_state
@@ -67,9 +81,21 @@ CODEX_OAUTH_SCOPE = "openid email profile offline_access"
 # GET authorize 落地页判定结果
 LANDING_KIND_OTP = "email_otp"
 LANDING_KIND_PASSWORD = "password"
+LANDING_KIND_CREATE_PASSWORD = "create_account_password"
+LANDING_KIND_CREATE_ACCOUNT = "create_account"
+LANDING_KIND_ABOUT_YOU = "about_you"
 LANDING_KIND_ERROR = "error"
 LANDING_KIND_LOGIN = "login"
 LANDING_KIND_UNKNOWN = "unknown"
+
+_FIRST_NAMES = (
+    "Alex", "Daniel", "Lucas", "Nathan", "Oliver", "Ethan", "Ryan", "Kevin",
+    "Emma", "Sophia", "Chloe", "Grace", "Hannah", "Claire", "Rachel", "Lauren",
+)
+_LAST_NAMES = (
+    "Miller", "Wilson", "Taylor", "Clark", "Lewis", "Walker", "Hall", "Young",
+    "Allen", "Wright", "Scott", "Adams", "Baker", "Carter", "Parker", "Brooks",
+)
 
 # OTP 取码回调：接收 trigger（触发发码）并返回验证码字符串或 None
 OtpProvider = Callable[[Callable[[], None]], Optional[str]]
@@ -87,6 +113,9 @@ class FlowOutcome:
     credentials: Optional[LoginCredentials] = None
     otp_code: Optional[str] = None
     error: Optional[str] = None
+    registration_status: str = "unknown"
+    failed_stage: str = ""
+    registered_password: str = ""
 
 
 class FlowError(Exception):
@@ -124,10 +153,14 @@ class Auth0LoginFlow:
         stage_reporter: Optional[StageReporter] = None,
         openai_gate: Optional[threading.Semaphore] = None,
         oauth_gate: Optional[threading.Semaphore] = None,
+        mailbox_password: str = "",
+        auto_register: bool = True,
     ) -> None:
         self.client = client
         self.email = email
         self.password = password
+        self.mailbox_password = mailbox_password
+        self.auto_register = auto_register
         self.otp_provider = otp_provider
         self.should_cancel = should_cancel
         self.include_oauth = include_oauth
@@ -142,6 +175,11 @@ class Auth0LoginFlow:
         self._authorize_url: str = ""
         # GET authorize 的落地页类型（诊断用；见 _send_otp_via_authorize）
         self._landing_kind: str = ""
+        self._verification_referer: str = EMAIL_VERIFICATION_PAGE_URL
+        self._registration_detected: bool = False
+        self._newly_registered: bool = False
+        self._registered_password: str = ""
+        self._last_stage: str = "starting"
 
     # ── 顶层编排 ─────────────────────────────────────────────
     def login(self) -> FlowOutcome:
@@ -163,11 +201,18 @@ class Auth0LoginFlow:
                 self._bootstrap()
                 data = self._submit_email()
                 data = self._drive(data)
+            data = self._drive_post_auth(data)
             self._report_stage("establishing_session", "正在建立 ChatGPT 会话")
             self._follow_continue(data)
             self._check_canceled()
             self._report_stage("fetching_session", "正在获取账户会话与 Access Token")
             credentials = self._get_session()
+            registration_status = "newly_registered" if self._newly_registered else "existing"
+            credentials.registration_status = registration_status
+            if self._newly_registered:
+                credentials.newly_registered = True
+            if self._registered_password:
+                credentials.registered_password = self._registered_password
             if self.include_oauth:
                 self._report_stage("preparing_oauth", "正在准备可自动刷新的 OAuth 凭证")
                 with self._oauth_slot():
@@ -184,9 +229,23 @@ class Auth0LoginFlow:
                 status=LoginStatus.SUCCESS,
                 credentials=credentials,
                 otp_code=self._last_otp,
+                registration_status=registration_status,
+                registered_password=self._registered_password,
             )
         except FlowError as exc:
-            return FlowOutcome(status=exc.status, error=exc.message)
+            reg_status = (
+                "newly_registered"
+                if self._newly_registered
+                else ("unregistered" if self._registration_detected else "unknown")
+            )
+            return FlowOutcome(
+                status=exc.status,
+                otp_code=self._last_otp,
+                error=exc.message,
+                registration_status=reg_status,
+                failed_stage=self._last_stage,
+                registered_password=self._registered_password,
+            )
 
     def _get_codex_oauth_tokens(self) -> tuple[dict, str]:
         """复用刚完成的 auth.openai.com 会话执行 Codex OAuth + PKCE。"""
@@ -417,12 +476,15 @@ class Auth0LoginFlow:
         return None
 
     # ── 步骤 4：提交邮箱 ─────────────────────────────────────
-    def _submit_email(self) -> dict:
+    def _submit_email(self, *, referer: str = LOGIN_PAGE_URL, signup: bool = False) -> dict:
         self._check_canceled()
+        body: dict = {"username": {"kind": "email", "value": self.email}}
+        if signup:
+            body["screen_hint"] = "signup"
         resp = self.client.post(
             AUTHORIZE_CONTINUE_URL,
-            json={"username": {"kind": "email", "value": self.email}},
-            headers=self._json_headers(LOGIN_PAGE_URL),
+            json=body,
+            headers=self._json_headers(referer),
             allow_redirects=False,
         )
         self._guard_cloudflare(resp)
@@ -466,6 +528,27 @@ class Auth0LoginFlow:
         )
         if landing == LANDING_KIND_ERROR:
             raise FlowError(LoginStatus.RATE_LIMITED, f"GET authorize 跳转到错误页(被风控/拒绝)：{final_url}")
+        if landing in {LANDING_KIND_CREATE_PASSWORD, LANDING_KIND_CREATE_ACCOUNT, LANDING_KIND_ABOUT_YOU}:
+            if not self.auto_register:
+                raise FlowError(
+                    LoginStatus.OTP_FAILED,
+                    f"该邮箱尚未注册 GPT 账号（停留在 {final_url}），且未开启自动注册",
+                )
+            if landing == LANDING_KIND_ABOUT_YOU:
+                return self._do_create_account()
+
+            def register_then_send() -> None:
+                if landing == LANDING_KIND_CREATE_PASSWORD:
+                    self._register_password_in_trigger()
+                else:
+                    self._continue_signup_in_trigger(
+                        referer=CREATE_ACCOUNT_PAGE_URL,
+                        signup=True,
+                        final_url=final_url,
+                        landing=landing,
+                    )
+
+            return self._complete_email_otp(register_then_send)
         if landing not in {LANDING_KIND_PASSWORD, LANDING_KIND_OTP}:
             raise FlowError(
                 LoginStatus.OTP_FAILED,
@@ -499,6 +582,13 @@ class Auth0LoginFlow:
                     self._report_stage("waiting_otp", "验证码已发送，正在等待邮件到达")
 
                 return self._complete_email_otp(send_password_mfa)
+            if page_type == PAGE_CREATE_ACCOUNT_PASSWORD:
+                if not self.auto_register:
+                    raise FlowError(LoginStatus.OTP_FAILED, "该邮箱尚未注册 GPT 账号，且未开启自动注册")
+                return self._complete_email_otp(self._register_password_in_trigger)
+            if page_type == PAGE_ABOUT_YOU:
+                data = self._do_create_account()
+                continue
             return data
         raise FlowError(LoginStatus.ERROR, "密码登录步骤过多，流程未收敛")
 
@@ -518,7 +608,7 @@ class Auth0LoginFlow:
         resp = self.client.post(
             EMAIL_OTP_VALIDATE_URL,
             json={"code": code},
-            headers=self._json_headers(EMAIL_VERIFICATION_PAGE_URL),
+            headers=self._json_headers(self._verification_referer),
             allow_redirects=False,
         )
         self._guard_cloudflare(resp)
@@ -595,7 +685,7 @@ class Auth0LoginFlow:
         resp = self.client.post(
             EMAIL_OTP_VALIDATE_URL,
             json={"code": code},
-            headers=self._json_headers(EMAIL_VERIFICATION_PAGE_URL),
+            headers=self._json_headers(self._verification_referer),
             allow_redirects=False,
         )
         self._guard_cloudflare(resp)
@@ -662,6 +752,28 @@ class Auth0LoginFlow:
                 # No further page means password authentication is complete.
                 raise _PasswordFlowCompleted(data)
             raise FlowError(LoginStatus.ERROR, "密码登录步骤过多，流程未收敛")
+        if landing == LANDING_KIND_CREATE_PASSWORD and self.auto_register:
+            self._registration_detected = True
+            return self._register_password_in_trigger()
+        if landing == LANDING_KIND_CREATE_ACCOUNT and self.auto_register:
+            self._registration_detected = True
+            return self._continue_signup_in_trigger(
+                referer=CREATE_ACCOUNT_PAGE_URL,
+                signup=True,
+                final_url=final_url,
+                landing=landing,
+            )
+        if landing == LANDING_KIND_ABOUT_YOU and self.auto_register:
+            self._registration_detected = True
+            data = self._do_create_account()
+            raise _PasswordFlowCompleted(data)
+        if landing == LANDING_KIND_LOGIN and self.auto_register:
+            return self._continue_signup_in_trigger(
+                referer=LOGIN_PAGE_URL,
+                signup=False,
+                final_url=final_url,
+                landing=landing,
+            )
         if landing == LANDING_KIND_ERROR:
             raise FlowError(
                 LoginStatus.RATE_LIMITED,
@@ -676,7 +788,221 @@ class Auth0LoginFlow:
                 f"未触发邮箱验证码：登录请求停留在 {final_url or landing or '未知页面'}；"
                 "请稍后重试或更换代理节点",
             )
+        if final_url:
+            self._verification_referer = final_url
+        # OpenAI 新版 auth_page 流程（2026-12 实测校准）：
+        # GET authorize 落在 /email-verification?auth_page=... 时仅渲染验证页，
+        # 尚未实际发信，必须显式调用 GET /api/accounts/email-otp/send 触发投递
+        # （覆盖 passwordless_login 与 passwordless_signup 两种模式）。
+        if "auth_page=" in final_url:
+            send_data = self._send_signup_otp(referer=final_url)
+            next_ref = str(send_data.get("continue_url") or "") if isinstance(send_data, dict) else ""
+            if next_ref:
+                self._verification_referer = next_ref
+            page = send_data.get("page") if isinstance(send_data, dict) else None
+            payload = page.get("payload") if isinstance(page, dict) else None
+            mode = str(payload.get("email_verification_mode") or "") if isinstance(payload, dict) else ""
+            if mode == "passwordless_signup":
+                self._registration_detected = True
+                if not self.auto_register:
+                    raise FlowError(
+                        LoginStatus.OTP_FAILED,
+                        "该邮箱尚未注册 GPT 账号（passwordless_signup），且未开启自动注册",
+                    )
         return landing
+
+    # ── 未注册账号自动注册子流程 ─────────────────────────────
+    def _pick_registration_password(self) -> str:
+        """为新注册 GPT 账号选择合规密码（OpenAI 要求至少 12 位）。"""
+        for candidate in (self.password.strip(), self.mailbox_password.strip()):
+            if len(candidate) >= 12:
+                return candidate
+        # 自动生成 16 位强密码（含大小写字母、数字与符号），完成后回写账户库
+        required = [
+            secrets.choice(string.ascii_uppercase),
+            secrets.choice(string.ascii_lowercase),
+            secrets.choice(string.digits),
+            secrets.choice("!@#$%&*"),
+        ]
+        alphabet = string.ascii_letters + string.digits + "!@#$%&*"
+        rest = [secrets.choice(alphabet) for _ in range(12)]
+        chars = required + rest
+        secrets.SystemRandom().shuffle(chars)
+        return "".join(chars)
+
+    @staticmethod
+    def _generate_registration_profile() -> tuple[str, str]:
+        """生成合规的英文姓名与成年出生日期（YYYY-MM-DD）。"""
+        rng = random.SystemRandom()
+        name = f"{rng.choice(_FIRST_NAMES)} {rng.choice(_LAST_NAMES)}"
+        year = rng.randint(1990, 2000)
+        month = rng.randint(1, 12)
+        day = rng.randint(1, 28)
+        return name, f"{year:04d}-{month:02d}-{day:02d}"
+
+    def _do_register_password(self) -> dict:
+        self._check_canceled()
+        self._registration_detected = True
+        self._report_stage("registering_account", "检测到未注册 GPT 账号，正在创建登录密码")
+        reg_password = self._pick_registration_password()
+        resp = self.client.post(
+            USER_REGISTER_URL,
+            json={"username": self.email, "password": reg_password},
+            headers=self._json_headers(CREATE_ACCOUNT_PASSWORD_PAGE_URL),
+            allow_redirects=False,
+        )
+        self._guard_cloudflare(resp)
+        self._guard_rate_limit(resp)
+        data = self._parse(resp)
+        self._raise_on_error(
+            data,
+            default_status=LoginStatus.ERROR,
+            default_msg=f"创建 GPT 账号失败（HTTP {resp.status_code}）",
+        )
+        if resp.status_code >= 400:
+            raise FlowError(LoginStatus.ERROR, f"创建 GPT 账号失败（HTTP {resp.status_code}）")
+        self._newly_registered = True
+        self._registered_password = reg_password
+        return data
+
+    def _do_create_account(self) -> dict:
+        self._check_canceled()
+        self._registration_detected = True
+        self._report_stage("completing_profile", "检测到未注册 GPT 账号，正在填写注册资料")
+        name, birthdate = self._generate_registration_profile()
+        resp = self.client.post(
+            CREATE_ACCOUNT_URL,
+            json={"name": name, "birthdate": birthdate},
+            headers=self._json_headers(ABOUT_YOU_PAGE_URL),
+            allow_redirects=False,
+        )
+        self._guard_cloudflare(resp)
+        self._guard_rate_limit(resp)
+        data = self._parse(resp)
+        self._raise_on_error(
+            data,
+            default_status=LoginStatus.ERROR,
+            default_msg=f"提交 GPT 注册资料失败（HTTP {resp.status_code}）",
+        )
+        if resp.status_code >= 400:
+            raise FlowError(LoginStatus.ERROR, f"提交 GPT 注册资料失败（HTTP {resp.status_code}）")
+        self._newly_registered = True
+        return data
+
+    def _send_signup_otp(self, *, referer: Optional[str] = None) -> dict:
+        """触发邮箱验证码（优先 GET email-otp/send，失败时回退 POST resend）。"""
+        ref = referer or self._verification_referer or EMAIL_VERIFICATION_PAGE_URL
+        send = self.client.get(
+            EMAIL_OTP_SEND_URL,
+            headers={"Accept": "application/json", "Referer": ref},
+            allow_redirects=False,
+        )
+        self._guard_cloudflare(send)
+        self._guard_rate_limit(send)
+        if send.status_code < 400:
+            return self._parse(send)
+        resend = self.client.post(
+            EMAIL_OTP_RESEND_URL,
+            json={},
+            headers=self._json_headers(ref),
+            allow_redirects=False,
+        )
+        self._guard_cloudflare(resend)
+        self._guard_rate_limit(resend)
+        if resend.status_code >= 400:
+            raise FlowError(
+                LoginStatus.OTP_FAILED,
+                f"发送邮箱验证码失败（HTTP {resend.status_code}）",
+            )
+        return self._parse(resend)
+
+    def _register_password_in_trigger(self) -> str:
+        """在邮箱基线建立后提交注册密码，并按服务端响应决定等待 OTP 或直接完成。"""
+        data = self._do_register_password()
+        page_type = self._page_type(data)
+        continue_url = str(data.get("continue_url") or "").lower()
+        if page_type == PAGE_EMAIL_OTP or LANDING_EMAIL_VERIFICATION in continue_url:
+            self._report_stage("sending_otp", "账号已创建，正在请求发送邮箱验证码")
+            self._send_signup_otp()
+            self._landing_kind = LANDING_KIND_OTP
+            return LANDING_KIND_OTP
+        if page_type == PAGE_ABOUT_YOU or LANDING_ABOUT_YOU in continue_url:
+            data = self._do_create_account()
+            raise _PasswordFlowCompleted(data)
+        if page_type == PAGE_ADD_PHONE or "/add-phone" in continue_url:
+            raise FlowError(LoginStatus.CAPTCHA_REQUIRED, "OpenAI 注册流程要求绑定手机号验证，纯协议无法跳过")
+        if continue_url:
+            raise _PasswordFlowCompleted(data)
+        self._report_stage("sending_otp", "账号已创建，正在请求发送邮箱验证码")
+        self._send_signup_otp()
+        self._landing_kind = LANDING_KIND_OTP
+        return LANDING_KIND_OTP
+
+    def _continue_signup_in_trigger(
+        self,
+        *,
+        referer: str,
+        signup: bool,
+        final_url: str,
+        landing: str,
+    ) -> str:
+        """落地 /create-account 或 /log-in 时调用 authorize/continue 探测真实下一步。"""
+        data = self._submit_email(referer=referer, signup=signup)
+        page_type = self._page_type(data)
+        continue_url = str(data.get("continue_url") or "").lower()
+        if page_type == PAGE_CREATE_ACCOUNT_PASSWORD or LANDING_CREATE_ACCOUNT_PASSWORD in continue_url:
+            return self._register_password_in_trigger()
+        if page_type == PAGE_EMAIL_OTP or LANDING_EMAIL_VERIFICATION in continue_url:
+            self._report_stage("sending_otp", "正在请求 OpenAI 发送邮箱验证码")
+            self._send_signup_otp()
+            self._landing_kind = LANDING_KIND_OTP
+            return LANDING_KIND_OTP
+        if page_type == PAGE_ABOUT_YOU or LANDING_ABOUT_YOU in continue_url:
+            data = self._do_create_account()
+            raise _PasswordFlowCompleted(data)
+        if page_type == PAGE_LOGIN_PASSWORD:
+            if not self.password.strip():
+                raise FlowError(
+                    LoginStatus.OTP_REQUIRED,
+                    "该账号要求 GPT 密码登录，当前导入未提供 GPT 密码。请补充 GPT 密码后重试。",
+                )
+            self._report_stage("verifying_password", "正在校验 GPT 密码")
+            data = self._do_password(data)
+            if self._page_type(data) == PAGE_EMAIL_OTP:
+                self._report_stage("sending_otp", "密码已通过，正在请求邮箱验证码")
+                self._send_password_mfa_otp()
+                self._landing_kind = LANDING_KIND_OTP
+                return LANDING_KIND_OTP
+            raise _PasswordFlowCompleted(data)
+        if page_type == PAGE_ADD_PHONE or "/add-phone" in continue_url:
+            raise FlowError(LoginStatus.CAPTCHA_REQUIRED, "OpenAI 注册流程要求绑定手机号验证，纯协议无法跳过")
+        if continue_url:
+            raise _PasswordFlowCompleted(data)
+        raise FlowError(
+            LoginStatus.OTP_FAILED,
+            f"未触发邮箱验证码：登录请求停留在 {final_url or landing or '未知页面'}；"
+            "请稍后重试或更换代理节点",
+        )
+
+    def _drive_post_auth(self, data: dict) -> dict:
+        """OTP 校验或注册推进后的收尾状态机：自动处理补填资料（about_you）或设置密码。"""
+        for _ in range(_MAX_STEPS):
+            page_type = self._page_type(data)
+            continue_url = str(data.get("continue_url") or "").lower()
+            if page_type == PAGE_ABOUT_YOU or LANDING_ABOUT_YOU in continue_url:
+                if not self.auto_register:
+                    raise FlowError(LoginStatus.OTP_FAILED, "该邮箱尚未完成 GPT 注册（需要填写个人资料）")
+                data = self._do_create_account()
+                continue
+            if page_type == PAGE_CREATE_ACCOUNT_PASSWORD or LANDING_CREATE_ACCOUNT_PASSWORD in continue_url:
+                if not self.auto_register:
+                    raise FlowError(LoginStatus.OTP_FAILED, "该邮箱尚未完成 GPT 注册（需要设置密码）")
+                data = self._do_register_password()
+                continue
+            if page_type == PAGE_ADD_PHONE or "/add-phone" in continue_url:
+                raise FlowError(LoginStatus.CAPTCHA_REQUIRED, "OpenAI 注册流程要求绑定手机号验证，纯协议无法跳过")
+            return data
+        raise FlowError(LoginStatus.ERROR, "注册收尾步骤过多，流程未收敛")
 
     def _send_password_mfa_otp(self) -> None:
         """Trigger the email code used as a second factor after password login."""
@@ -707,6 +1033,8 @@ class Auth0LoginFlow:
             )
 
     def _report_stage(self, stage: str, detail: str) -> None:
+        if stage:
+            self._last_stage = stage
         if self.stage_reporter is None:
             return
         try:
@@ -751,7 +1079,13 @@ class Auth0LoginFlow:
             return LANDING_KIND_UNKNOWN
         if LANDING_ERROR in url:
             return LANDING_KIND_ERROR
-        # 注意顺序：/log-in/password 是 /log-in 的子路径，必须先判密码页
+        # 注意顺序：子路径必须先于父路径判定
+        if LANDING_CREATE_ACCOUNT_PASSWORD in url:
+            return LANDING_KIND_CREATE_PASSWORD
+        if LANDING_CREATE_ACCOUNT in url:
+            return LANDING_KIND_CREATE_ACCOUNT
+        if LANDING_ABOUT_YOU in url:
+            return LANDING_KIND_ABOUT_YOU
         if LANDING_PASSWORD in url:
             return LANDING_KIND_PASSWORD
         if LANDING_EMAIL_VERIFICATION in url:
@@ -784,11 +1118,25 @@ class Auth0LoginFlow:
 
     # ── 步骤 6：跟随终态 continue_url 回到 chatgpt.com ──────
     def _follow_continue(self, data: dict) -> None:
-        continue_url = str(data.get("continue_url") or "")
-        if not continue_url:
+        current_data = data
+        for _ in range(_MAX_STEPS):
+            continue_url = str(current_data.get("continue_url") or "")
+            if not continue_url:
+                return
+            resp = self.client.get(continue_url, allow_redirects=True)
+            self._guard_cloudflare(resp)
+            landed = self._final_url(resp).lower()
+            if LANDING_ABOUT_YOU in landed and self.auto_register:
+                current_data = self._drive_post_auth(self._do_create_account())
+                continue
+            if LANDING_CREATE_ACCOUNT_PASSWORD in landed and self.auto_register:
+                current_data = self._drive_post_auth(self._do_register_password())
+                continue
+            if "/add-phone" in landed:
+                raise FlowError(LoginStatus.CAPTCHA_REQUIRED, "OpenAI 注册流程要求绑定手机号验证，纯协议无法跳过")
+            if LANDING_ERROR in landed:
+                raise FlowError(LoginStatus.RATE_LIMITED, f"登录/注册回调跳转到错误页（被风控或会话失效）：{self._final_url(resp)}")
             return
-        resp = self.client.get(continue_url, allow_redirects=True)
-        self._guard_cloudflare(resp)
 
     # ── 步骤 7：取 session（accessToken + refreshCookie）────
     def _get_session(self) -> LoginCredentials:
@@ -864,8 +1212,20 @@ class Auth0LoginFlow:
             code = str(error.get("code") or "")
             message = str(error.get("message") or default_msg)
         low = f"{code} {message}".lower()
-        if code == "invalid_username_or_password" or "password" in low and "invalid" in low:
+        if code == "invalid_username_or_password" or ("password" in low and "invalid" in low):
             raise FlowError(LoginStatus.INVALID_CREDENTIALS, "邮箱或密码错误")
+        if any(k in low for k in ("unsupported_country", "country_not_supported", "region_not_supported", "not available in your country", "unsupported region")):
+            raise FlowError(LoginStatus.ERROR, f"当前代理出口地区不支持 OpenAI 注册/登录，请切换美/日/新等支持地区代理：{message}")
+        if any(k in low for k in ("signup_disabled", "account_creation_disabled", "user_creation_disabled", "signup is currently unavailable", "identity_provider_not_allowed")):
+            raise FlowError(LoginStatus.ERROR, f"当前代理 IP 触发 OpenAI 限制注册，请更换干净住宅/静态代理节点：{message}")
+        if any(k in low for k in ("account_deactivated", "user_deactivated", "deactivated", "suspended", "banned", "account_deleted")):
+            raise FlowError(LoginStatus.INVALID_CREDENTIALS, f"该 GPT 账号已被 OpenAI 停用或封禁：{message}")
+        if any(k in low for k in ("phone_verification", "add_phone", "phone_required")):
+            raise FlowError(LoginStatus.CAPTCHA_REQUIRED, f"OpenAI 注册流程要求绑定手机号验证，纯协议无法跳过：{message}")
+        if any(k in low for k in ("expired_code", "invalid_code", "incorrect_code", "wrong_code", "otp_invalid")):
+            raise FlowError(LoginStatus.OTP_FAILED, f"邮箱验证码无效或已过期，请重试：{message}")
+        if any(k in low for k in ("session_expired", "invalid_state", "state_mismatch", "login_session_expired")):
+            raise FlowError(LoginStatus.ERROR, f"OpenAI 登录会话已过期（超时），请重试：{message}")
         if "rate" in low or "too many" in low:
             raise FlowError(LoginStatus.RATE_LIMITED, f"被限流：{message}")
         if "captcha" in low or "arkose" in low or "sentinel" in low:

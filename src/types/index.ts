@@ -23,6 +23,14 @@ export interface AccountCredentials {
   oauthExpiresAt?: string
   oauthLastRefreshedAt?: string
   oauthError?: string
+  /** 微软邮箱取码时若触发 RT 轮换，主进程随本次快照带回最新值。 */
+  msRefreshToken?: string
+  /** 未注册邮箱自动注册 GPT 账号时设置的登录密码。 */
+  registeredPassword?: string
+  /** 本次导入是否触发并完成了未注册 GPT 账号自动注册。 */
+  newlyRegistered?: boolean
+  /** 账号注册态：新注册 / 已有 GPT 账号 / 未完成注册 / 未知。 */
+  registrationStatus?: AccountRegistrationStatus
   apiKey: string
   billingInfo?: BillingInfo
 }
@@ -230,6 +238,7 @@ export interface RechargeBatch {
 
 export type ActiveAccountStatus = 'idle' | 'importing' | 'ready' | 'expired' | 'error'
 export type AccountStatus = ActiveAccountStatus | 'archived'
+export type AccountRegistrationStatus = 'newly_registered' | 'existing' | 'unregistered' | 'unknown'
 
 export interface AccountRecord {
   id: string
@@ -241,6 +250,16 @@ export interface AccountRecord {
   openaiPassword?: string
   /** 邮箱 2FA/TOTP 密钥（GMX 等需要两步验证的邮箱）。 */
   totpSecret?: string
+  /** 微软邮箱 OAuth2 Client ID（email----password----client_id----refresh_token）。 */
+  msClientId?: string
+  /** 微软邮箱 OAuth2 Refresh Token（支持 Graph / IMAP XOAUTH2 取码与自动轮换回写）。 */
+  msRefreshToken?: string
+  /** 账号注册状态：用于明确区分新协议注册、已有 GPT 账号或未注册中断。 */
+  registrationStatus?: AccountRegistrationStatus
+  /** 协议自动注册完成时间（ISO 8601）。 */
+  registeredAt?: string
+  /** 最近一次失败所处的协议阶段（connecting_mailbox / waiting_otp / completing_profile 等）。 */
+  lastErrorStage?: string
   /** Provider that last produced the stored credentials; refresh keeps using it. */
   loginProvider?: LoginMethod
   /** Stable import order. Smaller values appear and export first. */
@@ -297,6 +316,10 @@ export interface ParsedAccount {
   oauthRefreshToken?: string
   /** 可选的邮箱 2FA/TOTP 密钥（仅作为导入资料保留，不参与 RT 刷新）。 */
   totpSecret?: string
+  /** 微软邮箱 OAuth2 Client ID（四段式微软邮箱导入）。 */
+  msClientId?: string
+  /** 微软邮箱 OAuth2 Refresh Token（四段式微软邮箱导入）。 */
+  msRefreshToken?: string
   /** 预置的 OpenAI session JSON（含 accessToken + sessionToken），有值时可跳过登录直接导入。 */
   sessionData?: string
 }
@@ -307,6 +330,8 @@ export interface BatchAccountInput {
   mailboxPassword?: string
   openaiPassword?: string
   totpSecret?: string
+  msClientId?: string
+  msRefreshToken?: string
   /** Web 登录完成后继续获取 Codex OAuth RT / ID Token。 */
   includeOAuth?: boolean
 }
@@ -347,6 +372,8 @@ export interface SingleFetchExtra {
   mailboxPassword?: string
   openaiPassword?: string
   totpSecret?: string
+  msClientId?: string
+  msRefreshToken?: string
   provider?: LoginProviderConfig
   includeOAuth?: boolean
 }
@@ -392,6 +419,11 @@ export interface AccountLoginJobEvent {
   snapshot?: AccountSnapshot
   error?: string
   profilePending?: boolean
+  /** 即使任务中途失败也带回的注册态、失败阶段与已轮换/已创建的凭据。 */
+  registrationStatus?: AccountRegistrationStatus
+  failedStage?: string
+  msRefreshToken?: string
+  registeredPassword?: string
 }
 
 export interface AccountLoginJobPoll {
@@ -471,6 +503,8 @@ export interface AccountMetadata {
   password?: string
   mailboxPassword?: string
   openaiPassword?: string
+  msClientId?: string
+  msRefreshToken?: string
 }
 
 export interface ArchiveMetadata {

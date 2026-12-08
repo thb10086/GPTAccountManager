@@ -21,6 +21,7 @@ from .models import (
     BatchOtpRequest,
     BatchOtpResponse,
 )
+from .microsoft_client import MicrosoftOAuthEmailClient
 from .service import EmailOtpService
 
 __all__ = [
@@ -36,5 +37,6 @@ __all__ = [
     "WaitCodeRequest",
     "BatchOtpRequest",
     "BatchOtpResponse",
+    "MicrosoftOAuthEmailClient",
     "EmailOtpService",
 ]

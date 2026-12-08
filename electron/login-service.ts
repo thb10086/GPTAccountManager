@@ -128,6 +128,7 @@ class LoginServiceManager {
         GPTAM_PG_USER: 'gptam',
         GPT_LOGIN_SERVICE_TOKEN: token,
         PYTHONUNBUFFERED: '1',
+        PYTHONUTF8: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -179,7 +180,8 @@ class LoginServiceManager {
 
   private async resolveCommand(): Promise<{ executable: string; args: string[]; cwd: string }> {
     if (app.isPackaged) {
-      const executable = path.join(process.resourcesPath, 'login-service', 'gpt-login-service.exe')
+      const binName = process.platform === 'win32' ? 'gpt-login-service.exe' : 'gpt-login-service'
+      const executable = path.join(process.resourcesPath, 'login-service', binName)
       await assertExists(executable, '安装包缺少内嵌登录引擎')
       return { executable, args: [], cwd: path.dirname(executable) }
     }
@@ -189,13 +191,16 @@ class LoginServiceManager {
     const candidates = [
       configured,
       path.join(serviceDir, '.venv', 'Scripts', 'python.exe'),
+      path.join(serviceDir, '.venv', 'bin', 'python'),
+      path.join(serviceDir, '.venv', 'bin', 'python3'),
       path.resolve(process.cwd(), '.venv', 'Scripts', 'python.exe'),
+      path.resolve(process.cwd(), '.venv', 'bin', 'python'),
     ].filter(Boolean) as string[]
     for (const executable of candidates) {
       if (await exists(executable)) return { executable, args: ['app.py'], cwd: serviceDir }
     }
     // PATH fallback is intentionally last; spawn errors are surfaced in Settings/Diagnostics.
-    return { executable: 'python', args: ['app.py'], cwd: serviceDir }
+    return { executable: process.platform === 'win32' ? 'python' : 'python3', args: ['app.py'], cwd: serviceDir }
   }
 }
 
